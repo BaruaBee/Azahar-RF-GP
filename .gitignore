@@ -64,3 +64,16 @@ GIT-TAG
 
 # verify-release.sh downloads
 verify/
+
+# RF Plus local signing, credentials and release artifacts
+*.pk8
+*.jks
+*.keystore
+*.p12
+*.apk
+*.aab
+*.idsig
+.env
+.env.*
+local.properties
+rf-plus-build/
