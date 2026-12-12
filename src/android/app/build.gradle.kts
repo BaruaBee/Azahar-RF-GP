@@ -21,7 +21,7 @@ plugins {
  * next 680 years.
  */
 val autoVersion = (((System.currentTimeMillis() / 1000) - 1451606400) / 10).toInt()
-val abiFilter = listOf("arm64-v8a", "x86_64")
+val abiFilter = listOf("arm64-v8a")
 
 val downloadedJniLibsPath = "${layout.buildDirectory.get().asFile.path}/downloadedJniLibs"
 
@@ -37,7 +37,7 @@ val nceRunnerPath = "${layout.buildDirectory.get().asFile.path}/generated/nceRun
 android {
     namespace = "org.citra.citra_emu"
 
-    compileSdkVersion = "android-37"
+    compileSdkVersion = "android-37.0"
     ndkVersion = "27.3.13750724"
 
     compileOptions {
@@ -79,8 +79,8 @@ android {
         applicationId = "org.azahar_emu.azahar"
         minSdk = 29
         targetSdk = 37
-        versionCode = autoVersion
-        versionName = getGitVersion()
+        versionCode = maxOf(34500737, autoVersion)
+        versionName = "b36570a5a-plus"
 
         ndk {
             //noinspection ChromeOsAbiSupport
@@ -241,7 +241,7 @@ android {
         }
     }
 
-    externalNativeBuild {
+    if (!project.hasProperty("prebuiltCore")) externalNativeBuild {
         cmake {
             version = "3.25.0+"
             path = file("../../../CMakeLists.txt")
@@ -251,7 +251,11 @@ android {
     sourceSets {
         named("main") {
             // Set up path for downloaded native libraries
-            jniLibs.srcDir(downloadedJniLibsPath)
+            if (project.hasProperty("prebuiltCore")) {
+                jniLibs.srcDir(project.property("prebuiltCore").toString())
+            } else {
+                jniLibs.srcDir(downloadedJniLibsPath)
+            }
             // And for the GPU driver that is put in, if there is one
             jniLibs.srcDir("$gpuDriverPath/jniLibs")
             assets.srcDir("$gpuDriverPath/assets")
@@ -353,7 +357,7 @@ val unzipVulkanValidationLayers = tasks.register<Copy>("unzipVulkanValidationLay
 }
 
 tasks.named("preBuild") {
-    dependsOn(unzipVulkanValidationLayers)
+    if (!project.hasProperty("prebuiltCore")) dependsOn(unzipVulkanValidationLayers)
 }
 
 apply(from = "gpu_driver.gradle.kts")

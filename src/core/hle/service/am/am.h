@@ -269,6 +269,12 @@ public:
     }
 
     void AuthorizeDecryptionFromHLE();
+    void PreparePlusImport(bool linked) {
+        AuthorizeDecryptionFromHLE();
+        // Plus can install without linked console data. Keep the RF file format
+        // for linked consoles and leave imports made by emulated processes alone.
+        plus_local = !linked;
+    }
 
     bool SignatureChecksEnabed() const {
         return do_signature_checks;
@@ -289,6 +295,7 @@ private:
     bool from_cdn;
 
     bool decryption_authorized;
+    bool plus_local = false;
     bool do_signature_checks = false;
 
     bool is_done = false;
@@ -471,6 +478,7 @@ private:
  * @param update_callback callback function called during filesystem write
  * @returns bool whether the install was successful
  */
+InstallStatus InstallFromNus(u64 title_id, int version = -1);
 InstallStatus InstallCIA(const std::string& path,
                          std::function<ProgressCallback>&& update_callback = nullptr);
 

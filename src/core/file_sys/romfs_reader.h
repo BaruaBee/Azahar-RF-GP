@@ -45,7 +45,9 @@ private:
  */
 class DirectRomFSReader : public RomFSReader {
 public:
-    DirectRomFSReader(std::unique_ptr<FileUtil::IOFileBase>&& file) : file(std::move(file)) {}
+    DirectRomFSReader(std::unique_ptr<FileUtil::IOFileBase>&& file, bool encrypted = false,
+                      std::array<u8,16> key = {}, std::array<u8,16> ctr = {})
+        : file(std::move(file)), is_encrypted(encrypted), key(key), ctr(ctr) {}
 
     ~DirectRomFSReader() override = default;
 
@@ -61,6 +63,8 @@ public:
 
 private:
     std::unique_ptr<FileUtil::IOFileBase> file;
+    bool is_encrypted = false;
+    std::array<u8,16> key{}, ctr{};
 
     // Total cache size: 128KB
     static constexpr std::size_t cache_line_size = (1 << 13); // About 8KB
@@ -80,9 +84,16 @@ private:
                                                                  std::size_t length);
 
     template <class Archive>
-    void serialize(Archive& ar, const unsigned int) {
+    void serialize(Archive& ar, const unsigned int version) {
         ar& boost::serialization::base_object<RomFSReader>(*this);
         ar & file;
+        if (version >= 1) {
+            ar & is_encrypted;
+            if (is_encrypted) {
+                ar & key;
+                ar & ctr;
+            }
+        }
     }
     friend class boost::serialization::access;
 };
@@ -137,3 +148,5 @@ private:
 
 BOOST_CLASS_EXPORT_KEY(FileSys::DirectRomFSReader)
 BOOST_CLASS_EXPORT_KEY(FileSys::ArticRomFSReader)
+
+BOOST_CLASS_VERSION(FileSys::DirectRomFSReader, 1)

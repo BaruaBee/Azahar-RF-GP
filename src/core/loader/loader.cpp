@@ -53,7 +53,7 @@ FileType GuessFromExtension(const std::string& extension_) {
     if (extension == ".elf" || extension == ".axf")
         return FileType::ELF;
 
-    if (extension == ".cci" || extension == ".zcci" || extension == ".bcci" || extension == ".3ds")
+    if (extension == ".cci" || extension == ".zcci" || extension == ".bcci" || extension == ".3ds" || extension == ".z3ds")
         return FileType::CCI;
 
     if (extension == ".cxi" || extension == ".app" || extension == ".zcxi" || extension == ".bcxi")

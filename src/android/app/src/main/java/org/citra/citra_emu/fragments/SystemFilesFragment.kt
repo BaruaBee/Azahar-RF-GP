@@ -5,6 +5,14 @@
 package org.citra.citra_emu.fragments
 
 import android.content.DialogInterface
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.ensureActive
 import android.os.Bundle
 import android.text.method.LinkMovementMethod
 import android.view.Gravity
@@ -52,6 +60,7 @@ class SystemFilesFragment : Fragment() {
     private val homeViewModel: HomeViewModel by activityViewModels()
     private val gamesViewModel: GamesViewModel by activityViewModels()
 
+    private val plus: PlusSystemDownload by activityViewModels()
     private val regionStartSring = "RegionStart"
 
     private val homeMenuMap: MutableMap<String, String> = mutableMapOf()
@@ -83,6 +92,33 @@ class SystemFilesFragment : Fragment() {
         binding.dropdownSystemRegionStart.isSaveEnabled = false
 
         reloadUi()
+        val download = binding.buttonDownloadPlus
+        download.setOnClickListener {
+            if (plus.state.value.active) plus.stopRequested = true else chooseSystemFiles()
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                plus.state.collect { state ->
+                    download.text = if (state.active) {
+                        getString(R.string.plus_progress, state.done, state.total) + " · " + getString(android.R.string.cancel)
+                    } else getString(R.string.plus_download)
+                    if (!state.active && state.total > 0) {
+                        plus.state.value = PlusDownloadState()
+                        gamesViewModel.setShouldSwapData(true)
+                        populateHomeMenuOptions()
+                        val message = when {
+                            state.error != null -> getString(
+                                R.string.plus_error, state.title.toULong().toString(16), state.error
+                            )
+                            state.done < state.total -> getString(R.string.plus_cancel)
+                            else -> getString(R.string.plus_success)
+                        }
+                        MaterialAlertDialogBuilder(requireContext())
+                            .setMessage(message).setPositiveButton(android.R.string.ok, null).show()
+                    }
+                }
+            }
+        }
         if (savedInstanceState != null) {
             binding.dropdownSystemRegionStart
                 .setText(savedInstanceState.getString(regionStartSring), false)
@@ -338,6 +374,29 @@ class SystemFilesFragment : Fragment() {
         }
     }
 
+    private fun chooseSystemFiles() {
+        MaterialAlertDialogBuilder(requireContext()).setTitle(R.string.plus_type)
+            .setItems(R.array.systemFileTypes) { _, kind ->
+                MaterialAlertDialogBuilder(requireContext()).setTitle(R.string.plus_region)
+                    .setItems(R.array.systemFileRegions) { _, index ->
+                        val types = resources.getIntArray(R.array.systemFileTypeValues)
+                        val regions = resources.getIntArray(R.array.systemFileRegionValues)
+                        val titles = NativeLibrary.getSystemTitleIds(types[kind], regions[index])
+                        val label = resources.getStringArray(R.array.systemFileRegions)[index]
+                        val confirm = MaterialAlertDialogBuilder(requireContext())
+                        if (titles.isEmpty()) {
+                            confirm.setMessage(R.string.plus_empty)
+                                .setPositiveButton(android.R.string.ok, null).show()
+                        } else {
+                            confirm.setMessage(getString(R.string.plus_confirm, titles.size, label))
+                                .setNegativeButton(android.R.string.cancel, null)
+                                .setPositiveButton(android.R.string.ok) { _, _ -> plus.start(titles) }
+                                .show()
+                        }
+                    }.show()
+            }.show()
+    }
+
     private fun populateHomeMenuOptions() {
         regionValues = resources.getIntArray(R.array.systemFileRegionValues)
         val regionEntries = resources.getStringArray(R.array.systemFileRegions)
@@ -360,6 +419,39 @@ class SystemFilesFragment : Fragment() {
                 )
             )
             binding.dropdownSystemRegionStart.setText(availableMenus.keys.first(), false)
+        }
+    }
+}
+
+data class PlusDownloadState(
+    val active: Boolean = false,
+    val done: Int = 0,
+    val total: Int = 0,
+    val title: Long = 0L,
+    val error: String? = null
+)
+
+// Run the Plus installer serially. RF shares its emulated system and title database.
+class PlusSystemDownload : ViewModel() {
+    val state = MutableStateFlow(PlusDownloadState())
+    @Volatile var stopRequested = false
+
+    fun start(titles: LongArray) {
+        if (state.value.active || titles.isEmpty()) return
+        stopRequested = false
+        state.value = PlusDownloadState(true, 0, titles.size)
+        viewModelScope.launch(Dispatchers.IO) {
+            for ((index, title) in titles.withIndex()) {
+                ensureActive()
+                if (stopRequested) break
+                val result = NativeLibrary.downloadTitleFromNus(title)
+                if (result != NativeLibrary.InstallStatus.Success) {
+                    state.value = PlusDownloadState(false, index, titles.size, title, result.name)
+                    return@launch
+                }
+                state.value = PlusDownloadState(true, index + 1, titles.size)
+            }
+            state.value = state.value.copy(active = false)
         }
     }
 }

@@ -727,7 +727,8 @@ ResultVal<std::size_t> CIAFile::WriteContentData(u64 offset, std::size_t length,
                 }
                 current_content_index = static_cast<u16>(i);
                 current_content_file =
-                    std::make_unique<NCCHCryptoFile>(content_file_paths[i], decryption_authorized);
+                    std::make_unique<NCCHCryptoFile>(content_file_paths[i],
+                                                      decryption_authorized && !plus_local);
                 current_content_file->decryption_authorized = decryption_authorized;
 
                 current_content_install_result.type = InstallResult::Type::APP;
@@ -1483,6 +1484,125 @@ std::unique_ptr<FileUtil::IOFileBase> BundleCIAHandler::OpenContentFile(u64 titl
     return std::make_unique<FileUtil::NullIOFile>();
 }
 
+InstallStatus InstallFromNus(u64 title_id, int version) {
+    LOG_DEBUG(Service_AM, "Downloading {:X}", title_id);
+
+    if (GetTitleMediaType(title_id) != Service::FS::MediaType::NAND)
+        return InstallStatus::ErrorInvalid;
+
+    std::string path = fmt::format("/ccs/download/{:016X}/tmd", title_id);
+    if (version != -1) {
+        path += fmt::format(".{}", version);
+    }
+    auto tmd_response = Core::NUS::Download(path);
+    if (!tmd_response) {
+        LOG_ERROR(Service_AM, "Failed to download tmd for {:016X}", title_id);
+        return InstallStatus::ErrorFileNotFound;
+    }
+    FileSys::TitleMetadata tmd;
+    if (tmd.Load(*tmd_response) != Loader::ResultStatus::Success ||
+        tmd.GetTitleID() != title_id || tmd.GetContentCount() == 0)
+        return InstallStatus::ErrorInvalid;
+
+    path = fmt::format("/ccs/download/{:016X}/cetk", title_id);
+    auto cetk_response = Core::NUS::Download(path);
+    if (!cetk_response) {
+        LOG_ERROR(Service_AM, "Failed to download cetk for {:016X}", title_id);
+        return InstallStatus::ErrorFileNotFound;
+    }
+
+    // Check the signed metadata and every payload before writing any system file.
+    EnsureDefaultCertificates();
+    FileSys::Ticket ticket;
+    if (VerifyTitleMetadata(tmd).IsError() ||
+        ticket.Load(*cetk_response) != Loader::ResultStatus::Success ||
+        ticket.GetTitleID() != title_id || ticket.GetConsoleID() != 0 ||
+        VerifyTicket(ticket).IsError()) {
+        return InstallStatus::ErrorInvalid;
+    }
+    const auto title_key = ticket.GetTitleKey();
+    std::vector<u8> content;
+    const auto content_count = tmd.GetContentCount();
+    for (std::size_t i = 0; i < content_count; ++i) {
+        const std::string filename = fmt::format("{:08x}", tmd.GetContentIDByIndex(i));
+        path = fmt::format("/ccs/download/{:016X}/{}", title_id, filename);
+        const auto temp_response = Core::NUS::Download(path);
+        if (!temp_response) {
+            LOG_ERROR(Service_AM, "Failed to download content for {:016X}", title_id);
+            return InstallStatus::ErrorFileNotFound;
+        }
+        if (temp_response->size() != tmd.GetContentSizeByIndex(i))
+            return InstallStatus::ErrorInvalid;
+        auto plain = *temp_response;
+        if ((tmd.GetContentTypeByIndex(i) & FileSys::TMDContentTypeFlag::Encrypted) != 0) {
+            if (!title_key || plain.size() % 16 != 0) return InstallStatus::ErrorEncrypted;
+            auto iv = tmd.GetContentCTRByIndex(i);
+            CryptoPP::CBC_Mode<CryptoPP::AES>::Decryption dec(
+                title_key->data(), title_key->size(), iv.data());
+            dec.ProcessData(plain.data(), plain.data(), plain.size());
+        }
+        std::array<u8, CryptoPP::SHA256::DIGESTSIZE> digest{};
+        CryptoPP::SHA256().CalculateDigest(digest.data(), plain.data(), plain.size());
+        if (digest != tmd.GetContentHashByIndex(i)) return InstallStatus::ErrorInvalid;
+        content.insert(content.end(), temp_response->begin(), temp_response->end());
+    }
+
+    FileSys::CIAHeader fake_header{
+        .header_size = sizeof(FileSys::CIAHeader),
+        .type = 0,
+        .version = 0,
+        .cert_size = 0,
+        .tik_size = static_cast<u32_le>(cetk_response->size()),
+        .tmd_size = static_cast<u32_le>(tmd_response->size()),
+        .meta_size = 0,
+        .content_size = static_cast<u64>(content.size()),
+    };
+    for (u16 i = 0; i < content_count; ++i) {
+        fake_header.SetContentPresent(i);
+    }
+    std::vector<u8> header_data(sizeof(fake_header));
+    std::memcpy(header_data.data(), &fake_header, sizeof(fake_header));
+
+    CIAFile install_file{Core::System::GetInstance(), GetTitleMediaType(title_id)};
+    install_file.PreparePlusImport(HW::UniqueData::IsFullConsoleLinked());
+    std::size_t current_offset = 0;
+    const auto write_to_cia_file_aligned = [&install_file, &current_offset](std::vector<u8>& data) {
+        const u64 offset =
+            Common::AlignUp(current_offset + data.size(), FileSys::CIA_SECTION_ALIGNMENT);
+        data.resize(offset - current_offset, 0);
+        const auto result =
+            install_file.Write(current_offset, data.size(), true, false, data.data());
+        if (result.Failed()) {
+            LOG_ERROR(Service_AM, "CIA file installation aborted with error code {:08x}",
+                      result.Code().raw);
+            return InstallStatus::ErrorAborted;
+        }
+        current_offset += data.size();
+        return InstallStatus::Success;
+    };
+
+    auto result = write_to_cia_file_aligned(header_data);
+    if (result != InstallStatus::Success) {
+        return result;
+    }
+
+    result = write_to_cia_file_aligned(*cetk_response);
+    if (result != InstallStatus::Success) {
+        return result;
+    }
+
+    result = write_to_cia_file_aligned(*tmd_response);
+    if (result != InstallStatus::Success) {
+        return result;
+    }
+
+    result = write_to_cia_file_aligned(content);
+    if (result != InstallStatus::Success) {
+        return result;
+    }
+    return install_file.Close() ? InstallStatus::Success : InstallStatus::ErrorAborted;
+}
+
 InstallStatus InstallCIA(const std::string& path,
                          std::function<ProgressCallback>&& update_callback) {
     LOG_INFO(Service_AM, "Installing {}...", path);
@@ -1508,8 +1628,17 @@ InstallStatus InstallCIA(const std::string& path,
                 Service::AM::GetTitleMediaType(container.GetTitleMetadata().GetTitleID()));
 
             if (container.GetTitleMetadata().HasEncryptedContent(container.GetHeader())) {
-                LOG_ERROR(Service_AM, "File {} is encrypted! Aborting...", path);
-                return InstallStatus::ErrorEncrypted;
+                EnsureDefaultCertificates();
+                installFile.PreparePlusImport(HW::UniqueData::IsFullConsoleLinked());
+            } else {
+                NCCH_Header header{};
+                if (in_file->ReadAtBytes(&header, sizeof(header), container.GetContentOffset(0)) ==
+                    sizeof(header) && header.magic == FileUtil::MakeMagic('N','C','C','H') &&
+                    !header.no_crypto) {
+                    EnsureDefaultCertificates();
+                    installFile.PreparePlusImport(HW::UniqueData::IsFullConsoleLinked());
+                }
+                in_file->Seek(0, SEEK_SET);
             }
 
             std::vector<u8> buffer;
@@ -1630,7 +1759,7 @@ InstallStatus CheckCIAToInstall(const std::string& path, bool& is_compressed, bo
         const FileSys::TitleMetadata& tmd = container.GetTitleMetadata();
 
         if (tmd.HasEncryptedContent(container.GetHeader())) {
-            return InstallStatus::ErrorEncrypted;
+            return InstallStatus::Success;
         }
 
         for (size_t i = 0; i < tmd.GetContentCount(); i++) {
@@ -1643,9 +1772,7 @@ InstallStatus CheckCIAToInstall(const std::string& path, bool& is_compressed, bo
             if (ncch.magic != FileUtil::MakeMagic('N', 'C', 'C', 'H')) {
                 return InstallStatus::ErrorInvalid;
             }
-            if (!ncch.no_crypto) {
-                return InstallStatus::ErrorEncrypted;
-            }
+
         }
 
         return InstallStatus::Success;

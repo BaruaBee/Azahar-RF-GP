@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="system_type_minimal">最小系统</string>
+    <string name="system_type_old_3ds">旧版 3DS</string>
+    <string name="system_type_new_3ds">新版 3DS</string>
+    <string name="plus_download">下载系统文件（Plus）</string>
+    <string name="plus_type">选择系统类型</string>
+    <string name="plus_region">选择地区</string>
+    <string name="plus_confirm">即将安装 %1$d 个系统组件（%2$s）。请先备份现有系统数据。</string>
+    <string name="plus_progress">已安装 %1$d / %2$d</string>
+    <string name="plus_success">系统文件已安装。</string>
+    <string name="plus_error">安装在 %1$s 处停止（%2$s）。已安装的文件会保留。</string>
+    <string name="plus_empty">该选项没有可安装的系统文件。</string>
+    <string name="plus_cancel">已取消安装。</string>
+</resources>

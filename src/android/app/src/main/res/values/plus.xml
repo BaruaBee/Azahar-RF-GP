@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="system_type_minimal">Minimal</string>
+    <string name="system_type_old_3ds">Old 3DS</string>
+    <string name="system_type_new_3ds">New 3DS</string>
+    <string name="plus_download">Download system files (Plus)</string>
+    <string name="plus_type">Choose a system</string>
+    <string name="plus_region">Choose a region</string>
+    <string name="plus_confirm">Install %1$d system titles for %2$s? Back up existing system data first.</string>
+    <string name="plus_progress">Installed %1$d of %2$d</string>
+    <string name="plus_success">System files installed.</string>
+    <string name="plus_error">Stopped at %1$s (%2$s). Previously installed files have been kept.</string>
+    <string name="plus_empty">No system files are listed for this selection.</string>
+    <string name="plus_cancel">Installation cancelled.</string>
+</resources>
