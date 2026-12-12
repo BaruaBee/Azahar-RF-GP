@@ -30,6 +30,7 @@ public:
     void Reload();
     // Load a per-game config overlay by title id. Does not create files.
     void LoadPerGameConfig(u64 title_id);
+    void ApplyDrawSettings();
 
 private:
     /**

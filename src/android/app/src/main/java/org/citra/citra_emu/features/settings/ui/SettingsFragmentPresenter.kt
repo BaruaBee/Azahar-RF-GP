@@ -1170,6 +1170,26 @@ class SettingsFragmentPresenter(
                 )
             )
             add(
+                SwitchSetting(
+                    editingSettings,
+                    BooleanSetting.KEEP_TWIN_DRAWS,
+                    R.string.keep_twin_draws,
+                    R.string.keep_twin_draws_description,
+                    BooleanSetting.KEEP_TWIN_DRAWS.key,
+                    BooleanSetting.KEEP_TWIN_DRAWS.defaultValue
+                )
+            )
+            add(
+                SwitchSetting(
+                    editingSettings,
+                    BooleanSetting.KEEP_ALL_DRAWS,
+                    R.string.keep_all_draws,
+                    R.string.keep_all_draws_description,
+                    BooleanSetting.KEEP_ALL_DRAWS.key,
+                    BooleanSetting.KEEP_ALL_DRAWS.defaultValue
+                )
+            )
+            add(
                 SingleChoiceSetting(
                     editingSettings,
                     IntSetting.RESOLUTION_FACTOR,

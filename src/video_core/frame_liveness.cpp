@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include "common/rf_render_compat.h"
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -72,8 +73,8 @@ void FrameLiveness::UpdateActive() {
     const bool stereo_shown =
         Settings::values.render_3d.GetValue() != Settings::StereoRenderOption::Off &&
         Settings::values.render_3d_which_display.GetValue() != Settings::StereoWhichDisplay::None;
-    const bool wanted = allowed && Settings::values.disable_right_eye_render.GetValue() &&
-                        !stereo_shown;
+    const bool wanted = allowed && !RFCompat::KeepDraws() &&
+                        Settings::values.disable_right_eye_render.GetValue() && !stereo_shown;
     if (wanted != active) {
         active = wanted;
         Forget();

@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include "common/rf_render_compat.h"
 #include <algorithm>
 #include <bit>
 #include <array>
@@ -370,10 +371,14 @@ GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
     // rules are given nobody to ask, and nothing of it is in their way)
     rule_verify = std::make_unique<TargetCheck>(*this);
 #endif
-    work_rules->Add(std::make_unique<RepeatedEyeRule>(rule_verify.get()));
-    work_rules->Add(std::make_unique<RepeatedRunRule>(rule_verify.get()));
-    work_rules->Add(std::make_unique<TwinPassRule>(
-        [this](const DrawPixelCopy& copy) { CarryOutPixelCopy(copy); }, rule_verify.get()));
+    if (!RFCompat::KeepDraws()) {
+        work_rules->Add(std::make_unique<RepeatedEyeRule>(rule_verify.get()));
+        work_rules->Add(std::make_unique<RepeatedRunRule>(rule_verify.get()));
+        if (!RFCompat::KeepTwin()) {
+            work_rules->Add(std::make_unique<TwinPassRule>(
+                [this](const DrawPixelCopy& copy) { CarryOutPixelCopy(copy); }, rule_verify.get()));
+        }
+    }
 
     impl->vblank_event = impl->timing.RegisterEvent(
         "GPU::VBlankCallback",
