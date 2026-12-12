@@ -67,10 +67,13 @@ private:
         VkDeviceMemory memory{};
         VmaVirtualBlock book{};
         VkDeviceSize used{};
+        // A failed aligned fit stays impossible until a range in this block is freed.
+        VkDeviceSize miss_size{};
+        VkDeviceSize miss_alignment{};
     };
 
     /// Asks the driver for a block; `how` says for the log who does
-    bool MakeBlock(Block& block, const char* how);
+    VkResult MakeBlock(Block& block, const char* how);
     void FreeBlock(const Block& block);
     /// The thread that asks ahead, and gives back the blocks left empty
     void Work();
@@ -89,8 +92,9 @@ private:
     VkDeviceSize free_bytes{};
     /// A block is being asked for ahead
     bool growing{};
-    /// The driver had no block to give
-    bool failed{};
+    // A failed growth leaves remaining blocks reusable. Never race the fallback
+    // allocator for another 64 MiB in the same pool after a driver failure.
+    bool growth_disabled{};
     bool stop{};
     /// For the log: images made here, images not for here, times the maker had to wait
     u32 made{};

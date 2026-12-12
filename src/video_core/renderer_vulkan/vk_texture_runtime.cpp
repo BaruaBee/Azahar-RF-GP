@@ -1586,7 +1586,7 @@ bool TextureRuntime::MayTakeOverNow(const Surface& surface) const {
             }));
 }
 
-bool TextureRuntime::StillNeeded(Surface& surface) {
+bool TextureRuntime::StillNeeded(Surface& surface, u64 free_tick) {
     const u64 serial = surface.SerialIfAny();
     if (serial == 0) {
         return false;
@@ -1601,7 +1601,8 @@ bool TextureRuntime::StillNeeded(Surface& surface) {
             return true;
         }
     }
-    const u64 free_tick = GetResourceFreeTick();
+    // The collector already refreshed the timeline. An older snapshot can only
+    // postpone retirement, never make an in-flight read look complete.
     for (std::size_t i = 0; i < late_uses.size(); i++) {
         if (late_uses[i].first != serial) {
             continue;

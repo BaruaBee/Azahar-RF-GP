@@ -1112,6 +1112,8 @@ class SettingsFragmentPresenter(
     // The bottom screen is 320x240
     private fun bottomResolutionName(quarters: Int): String = when (quarters) {
         0 -> settingsActivity.getString(R.string.bottom_resolution_same_as_top)
+        1 -> settingsActivity.getString(R.string.bottom_resolution_fit)
+        2 -> settingsActivity.getString(R.string.bottom_resolution_economy)
 
         4 -> settingsActivity.getString(R.string.bottom_resolution_1x)
 
@@ -2483,9 +2485,9 @@ class SettingsFragmentPresenter(
         // own resolution up to 18 times that
         private val RESOLUTION_FACTORS = intArrayOf(0) + (4..72).toList()
 
-        // In quarters, as IntSetting.BOTTOM_RESOLUTION_FACTOR: the top screen's, and from the
-        // console's own resolution up to 18 times that
-        private val BOTTOM_RESOLUTION_FACTORS = intArrayOf(0) + (4..72).toList()
+        // Quarter steps. Values 0, 1 and 2 mean follow top, fit, and economy.
+        // Only 4..72 specify a fixed resolution.
+        private val BOTTOM_RESOLUTION_FACTORS = intArrayOf(0, 1, 2) + (4..72).toList()
         private const val SCREEN_WIDTH = 400
         private const val BOTTOM_SCREEN_WIDTH = 320
         private const val SCREEN_HEIGHT = 240

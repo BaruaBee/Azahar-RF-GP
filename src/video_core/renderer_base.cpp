@@ -17,6 +17,7 @@
 #include "core/tracer/recorder.h"
 #include "video_core/debug_utils/debug_utils.h"
 #include "video_core/frame_state_dump.h"
+#include "video_core/heuristics/dual_screen_scale.h"
 #include "video_core/renderer_base.h"
 
 namespace VideoCore {
@@ -35,8 +36,20 @@ Common::ResolutionScale RendererBase::AskedResolutionScaleFactor() {
     }
 
     const float scale_factor = Settings::values.resolution_factor.GetValue();
-    return scale_factor != 0.f ? Common::ResolutionScale::Closest(scale_factor)
-                               : render_window.GetFramebufferLayout().GetScalingRatio();
+    if (scale_factor != 0.f) {
+        return Common::ResolutionScale::Closest(scale_factor);
+    }
+    const auto& main = render_window.GetFramebufferLayout();
+#ifdef ANDROID
+    // When screens are swapped, the top image is sized by its visible display.
+    if (secondary_window && secondary_window->IsVisible() && DualScreenScale::BottomOnly(main)) {
+        const auto& other = secondary_window->GetFramebufferLayout();
+        if (DualScreenScale::TopOnly(other)) {
+            return other.GetScalingRatio();
+        }
+    }
+#endif
+    return main.GetScalingRatio();
 }
 
 Common::ResolutionScale RendererBase::GetResolutionScaleFactor() {
@@ -74,7 +87,17 @@ Common::ResolutionScale RendererBase::GetBottomResolutionScaleFactor() {
     // The setting: 0 for the top screen's scale, which dynamic resolution lowers and raises
     // for both screens; a scale of its own stays as it is set
     const float own = Settings::values.bottom_resolution_factor.GetValue();
-    return own >= 1.f ? Common::ResolutionScale::Closest(own) : top;
+    if (own >= 1.f) {
+        return Common::ResolutionScale::Closest(own);
+    }
+#ifdef ANDROID
+    if ((own == DualScreenScale::Fit || own == DualScreenScale::Economy) &&
+        secondary_window && secondary_window->IsVisible()) {
+        return DualScreenScale::Cap(top, own, render_window.GetFramebufferLayout(),
+                                    secondary_window->GetFramebufferLayout());
+    }
+#endif
+    return top;
 }
 
 void RendererBase::GovernResolution() {
@@ -193,9 +216,21 @@ bool RendererBase::ShouldPresentImage() {
     bool layout_changed = !SameLayout(layout, presented_layout);
     presented_layout = layout;
     if (secondary_window) {
-        const Layout::FramebufferLayout& secondary = secondary_window->GetFramebufferLayout();
-        layout_changed |= !SameLayout(secondary, presented_secondary_layout);
-        presented_secondary_layout = secondary;
+#ifdef ANDROID
+        // A hidden display contributes no image. A transition back to a visible
+        // one needs a fresh frame even if the guest did not swap its buffers.
+        if (!secondary_window->IsVisible()) {
+            if (presented_secondary_layout.width != 0) {
+                layout_changed = true;
+                presented_secondary_layout.width = 0;
+            }
+        } else
+#endif
+        {
+            const auto& secondary = secondary_window->GetFramebufferLayout();
+            layout_changed |= !SameLayout(secondary, presented_secondary_layout);
+            presented_secondary_layout = secondary;
+        }
     }
 
     const bool requested = settings.screenshot_requested || settings.bg_color_update_requested ||

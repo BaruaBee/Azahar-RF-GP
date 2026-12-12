@@ -1,0 +1,9 @@
+Queued test: 513 -> 129 writes, byte-identical, cross-read OK
+3000 torn suffixes recovered
+Short I/O, failed flush, damaged zstd, lone write and >4 MiB boundary passed
+Concurrent producers: 4000 unique records, no gaps or duplicates
+Cache fault tests: 21/21 retained, scan fault/seek failure/inconsistent footer preserved; <=3 pending completed entries
+20 replacement cases passed: atomic, backup, rollback, restart, short writes, sync, corruption, rename faults
+Verified >4 MiB staged replacement, continued append and readback passed
+25000 GC cases: ticks 166957 -> 24222, fb visits 4977031 -> 1176039
+Moving timeline, OOM and fatal errors, 3000 fallbacks, existing block reuse and 12 concurrent requests passed

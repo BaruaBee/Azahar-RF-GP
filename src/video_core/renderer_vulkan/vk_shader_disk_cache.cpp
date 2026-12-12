@@ -751,12 +751,11 @@ ShaderDiskCache::CacheFile::ReadNextHeader(
 ShaderDiskCache::CacheEntry::CacheEntryHeader ShaderDiskCache::CacheFile::ReadAtHeader(
     size_t position) {
 
-    CacheEntry::CacheEntryHeader header;
-
-    if (!ReadFromFileCached(&header, position, sizeof(header))) {
-        return CacheEntry::CacheEntryHeader();
+    CacheEntry::CacheEntryHeader header{};
+    const auto bytes = ReadWindow(position, sizeof(header));
+    if (bytes.size() == sizeof(header)) {
+        std::memcpy(&header, bytes.data(), sizeof(header));
     }
-
     return header;
 }
 
@@ -769,26 +768,26 @@ ShaderDiskCache::CacheEntry ShaderDiskCache::CacheFile::ReadAt(size_t position) 
 
     res.header = ReadAtHeader(position);
 
-    if (res.header.Valid()) {
-
-        // We have everything validated, read the data.
-        u32 payload_size = res.header.entry_size - headers_size;
-        std::vector<u8> payload(payload_size);
-
-        if (ReadFromFileCached(payload.data(), (position + sizeof(CacheEntry::CacheEntryHeader)),
-                               payload_size)) {
-            // Decompress data if needed
-            if (res.header.zstd_compressed) {
-                if (Common::Compression::GetDecompressedSize(payload) <
-                    CacheEntry::MAX_ENTRY_SIZE) {
-                    res.data = Common::Compression::DecompressDataZSTD(payload);
-                    res.valid = true;
-                }
-            } else {
-                res.data = std::move(payload);
-                res.valid = true;
-            }
+    if (!res.header.Valid() || position > file_size ||
+        res.header.entry_size > file_size - position) {
+        return res;
+    }
+    const size_t size = res.header.entry_size - headers_size;
+    const auto payload = ReadWindow(position + sizeof(CacheEntry::CacheEntryHeader), size);
+    if (payload.empty()) {
+        return res;
+    }
+    if (res.header.zstd_compressed) {
+        // Decompress directly from the read window. No temporary payload copy.
+        const auto expected = Common::Compression::GetDecompressedSize(payload);
+        if (expected == 0 || expected >= CacheEntry::MAX_ENTRY_SIZE) {
+            return res;
         }
+        res.data = Common::Compression::DecompressDataZSTD(payload);
+        res.valid = res.data.size() == expected;
+    } else {
+        res.data.assign(payload.begin(), payload.end());
+        res.valid = true;
     }
     return res;
 }
@@ -804,7 +803,10 @@ size_t ShaderDiskCache::CacheFile::GetTotalEntries() {
         return next_entry_id;
     }
 
-    file_size = file.GetSize();
+    if (!Measure()) {
+        io_failed = true;
+        return SIZE_MAX;
+    }
     if (file_size == 0) {
         next_entry_id = 0;
         return next_entry_id;
@@ -812,8 +814,14 @@ size_t ShaderDiskCache::CacheFile::GetTotalEntries() {
 
     CacheEntry::CacheEntryFooter footer{};
 
-    if (file.ReadAtArray(&footer, 1, file_size - sizeof(footer)) == sizeof(footer) &&
-        footer.version == CacheEntry::CacheEntryFooter::ENTRY_VERSION) {
+    if (file_size < sizeof(footer) + sizeof(CacheEntry::CacheEntryHeader)) {
+        return SIZE_MAX;
+    }
+    if (file.ReadAtArray(&footer, 1, file_size - sizeof(footer)) != sizeof(footer)) {
+        io_failed = true;
+        return SIZE_MAX;
+    }
+    if (footer.version == CacheEntry::CacheEntryFooter::ENTRY_VERSION) {
         next_entry_id = footer.entry_id + 1;
     } else {
         file_size = 0;
@@ -823,6 +831,24 @@ size_t ShaderDiskCache::CacheFile::GetTotalEntries() {
     return next_entry_id;
 }
 
+void ShaderDiskCache::CacheFile::FlushBatch() {
+    if (batch.empty()) {
+        return;
+    }
+    if (file.WriteBytes(batch.data(), batch.size()) != batch.size() || !file.IsGood() ||
+        !file.Flush()) {
+        // Leave a short write at EOF for DropTornTail. Never append behind it.
+        io_failed = true;
+        next_entry_id = SIZE_MAX;
+        LOG_ERROR(Render_Vulkan, "Shader cache write failed, suspending appends for this file");
+    }
+    batch.clear();
+    batch_entries = 0;
+    if (batch.capacity() > 2 * BATCH_BYTES) {
+        std::vector<u8>{}.swap(batch);
+    }
+}
+
 void ShaderDiskCache::CacheFile::Append(CacheEntryType type, u64 id, std::span<const u8> data,
                                         bool compress) {
     if (curr_mode != CacheOpMode::APPEND) {
@@ -830,9 +856,11 @@ void ShaderDiskCache::CacheFile::Append(CacheEntryType type, u64 id, std::span<c
     }
 
     std::vector<u8> copy_data(data.begin(), data.end());
-
+    pending_appends.fetch_add(1, std::memory_order_relaxed);
     append_worker.QueueWork([this, type, id, compress, data = std::move(copy_data)]() {
         if (next_entry_id == SIZE_MAX || !file.IsGood()) {
+            io_failed = true;
+            pending_appends.fetch_sub(1, std::memory_order_relaxed);
             return;
         }
 
@@ -847,10 +875,18 @@ void ShaderDiskCache::CacheFile::Append(CacheEntryType type, u64 id, std::span<c
 
         if (compress) {
             data_compress = Common::Compression::CompressDataZSTDDefault(data);
-            data_final = data_compress;
-            header.zstd_compressed.Assign(true);
+            data_final = data_compress.empty() ? std::span<const u8>{data}
+                                               : std::span<const u8>{data_compress};
+            header.zstd_compressed.Assign(!data_compress.empty());
         } else {
             data_final = data;
+        }
+        if (batch.size() + headers_size + data_final.size() > BATCH_BYTES) {
+            FlushBatch();
+            if (next_entry_id == SIZE_MAX) {
+                pending_appends.fetch_sub(1, std::memory_order_relaxed);
+                return;
+            }
         }
         header.entry_version = CacheEntry::CacheEntryHeader::ENTRY_VERSION;
         footer.version.Assign(CacheEntry::CacheEntryFooter::ENTRY_VERSION);
@@ -860,67 +896,141 @@ void ShaderDiskCache::CacheFile::Append(CacheEntryType type, u64 id, std::span<c
         header.type = type;
         header.id = id;
 
-        std::vector<u8> out_data(data_final.size() + headers_size);
-        memcpy(out_data.data(), &header, sizeof(header));
-        memcpy(out_data.data() + sizeof(header), data_final.data(), data_final.size());
-        memcpy(out_data.data() + sizeof(header) + data_final.size(), &footer, sizeof(footer));
+        const size_t start = batch.size();
+        batch.resize(start + header.entry_size);
+        auto* out = batch.data() + start;
+        std::memcpy(out, &header, sizeof(header));
+        std::memcpy(out + sizeof(header), data_final.data(), data_final.size());
+        std::memcpy(out + sizeof(header) + data_final.size(), &footer, sizeof(footer));
+        if (staging) {
+            staged_hash = Common::HashCombine(staged_hash, Common::ComputeHash64(out, header.entry_size));
+        }
+        ++batch_entries;
 
-        file.WriteBytes(out_data.data(), out_data.size());
-        if (file.IsGood()) {
-            file.Flush();
+        // Only combine work already queued. A lone record never waits for a timer.
+        const bool last = pending_appends.fetch_sub(1, std::memory_order_relaxed) == 1;
+        if (last || type == CacheEntryType::FILE_INFO || batch_entries >= BATCH_ENTRIES ||
+            batch.size() >= BATCH_BYTES) {
+            FlushBatch();
         }
     });
 }
 
-void ShaderDiskCache::CacheFile::DropTornTail() {
-    constexpr u32 headers_size =
-        sizeof(CacheEntry::CacheEntryHeader) + sizeof(CacheEntry::CacheEntryFooter);
-    u64 good_end = 0;
-    u64 size = 0;
-    {
-        FileUtil::IOFile whole{filepath, "rb"};
-        if (!whole.IsGood()) {
-            return;
+bool ShaderDiskCache::CacheFile::Measure() {
+    // GetSize returns zero on a seek error. Never treat that as an empty cache.
+    if (!file.Seek(0, SEEK_END)) {
+        return false;
+    }
+    const u64 size = file.Tell();
+    if (size >= SIZE_MAX) {
+        return false;
+    }
+    file_size = static_cast<size_t>(size);
+    return true;
+}
+
+bool ShaderDiskCache::CacheFile::DropTornTail() {
+    using Header = CacheEntry::CacheEntryHeader;
+    using Footer = CacheEntry::CacheEntryFooter;
+    constexpr size_t overhead = sizeof(Header) + sizeof(Footer);
+    if (!Measure()) {
+        return false;
+    }
+    const size_t size = file_size;
+    if (size < overhead) {
+        return true;
+    }
+    Footer last{};
+    if (file.ReadAtArray(&last, 1, size - sizeof(last)) != sizeof(last)) {
+        return false;
+    }
+    if (last.version == Footer::ENTRY_VERSION && last.entry_size >= overhead &&
+        last.entry_size <= size) {
+        Header tail{};
+        if (file.ReadAtArray(&tail, 1, size - last.entry_size) != sizeof(tail)) {
+            return false;
         }
-        size = whole.GetSize();
-        if (size < headers_size) {
-            return;
-        }
-        // A file that ends in a footer is whole: nothing to look for. (ReadAtArray says how
-        // many bytes it read.)
-        CacheEntry::CacheEntryFooter last{};
-        if (whole.ReadAtArray(&last, 1, size - sizeof(last)) == sizeof(last) &&
-            last.version == CacheEntry::CacheEntryFooter::ENTRY_VERSION) {
-            return;
-        }
-        // Entry by entry from the start, as far as they are complete
-        while (good_end + headers_size <= size) {
-            CacheEntry::CacheEntryHeader header{};
-            if (whole.ReadAtArray(&header, 1, good_end) != sizeof(header) || !header.Valid() ||
-                good_end + header.entry_size > size) {
-                break;
-            }
-            CacheEntry::CacheEntryFooter footer{};
-            if (whole.ReadAtArray(&footer, 1, good_end + header.entry_size - sizeof(footer)) !=
-                    sizeof(footer) ||
-                footer.version != CacheEntry::CacheEntryFooter::ENTRY_VERSION ||
-                footer.entry_size != header.entry_size) {
-                break;
-            }
-            good_end += header.entry_size;
+        if (tail.Valid() && tail.entry_size == last.entry_size) {
+            return true;
         }
     }
-    if (good_end == 0 || good_end >= size) {
-        return;
+
+    // Only a record crossing the physical EOF or a partial header proves a torn
+    // append. A short pread or an inconsistent complete record proves no such thing.
+    size_t good_end = 0;
+    size_t count = 0;
+    while (size - good_end >= sizeof(Header)) {
+        Header header{};
+        if (file.ReadAtArray(&header, 1, good_end) != sizeof(header)) {
+            return false;
+        }
+        if (!header.Valid()) {
+            return false;
+        }
+        if (header.entry_size > size - good_end) {
+            break;
+        }
+        Footer footer{};
+        const size_t end = good_end + header.entry_size;
+        if (file.ReadAtArray(&footer, 1, end - sizeof(footer)) != sizeof(footer) ||
+            footer.version != Footer::ENTRY_VERSION || footer.entry_size != header.entry_size ||
+            footer.entry_id != count) {
+            return false;
+        }
+        ++count;
+        good_end = end;
     }
-    LOG_WARNING(Render_Vulkan,
-                "Shader cache {} ends in an entry that was not written out: {} bytes dropped, "
-                "{} kept",
-                filepath, size - good_end, good_end);
-    FileUtil::IOFile whole{filepath, "r+b"};
-    if (!whole.IsGood() || !whole.Resize(good_end)) {
-        LOG_ERROR(Render_Vulkan, "Could not cut the shader cache {} back", filepath);
+    if (good_end == 0 || good_end == size) {
+        return true;
     }
+    if (!file.Close()) {
+        return false;
+    }
+    file = FileUtil::IOFile(filepath, "r+b");
+    if (!file.IsGood() || !Measure() || file_size != size || !file.Resize(good_end) ||
+        !file.Sync() || !file.Close()) {
+        return false;
+    }
+    LOG_WARNING(Render_Vulkan, "Shader cache {}: removed {} unfinished bytes", filepath,
+                size - good_end);
+    file = FileUtil::IOFile(filepath, "rb");
+    return file.IsGood();
+}
+
+bool ShaderDiskCache::CacheFile::VerifyReplacement() {
+    append_worker.WaitForRequests();
+    const size_t expected = next_entry_id;
+    if (!staging || curr_mode != CacheOpMode::APPEND || io_failed || expected == SIZE_MAX ||
+        expected == 0 || pending_appends != 0 || !batch.empty() || !file.Sync() || !file.Close()) {
+        return false;
+    }
+    // Inspect the exact file we will commit without attempting tail repair.
+    curr_mode = CacheOpMode::NONE;
+    file = FileUtil::IOFile(filepath, "rb");
+    if (!file.IsGood() || !Measure()) {
+        return false;
+    }
+    size_t offset = 0;
+    u64 hash = 0;
+    for (size_t i = 0; i < expected; ++i) {
+        auto header = ReadAtHeader(offset);
+        if (!header.Valid() || (i == 0) != (header.type == CacheEntryType::FILE_INFO)) {
+            return false;
+        }
+        const auto bytes = ReadWindow(offset, header.entry_size);
+        if (bytes.empty()) {
+            return false;
+        }
+        CacheEntry::CacheEntryFooter footer{};
+        std::memcpy(&footer, bytes.data() + bytes.size() - sizeof(footer), sizeof(footer));
+        if (footer.version != CacheEntry::CacheEntryFooter::ENTRY_VERSION ||
+            footer.entry_size != header.entry_size || footer.entry_id != i) {
+            return false;
+        }
+        hash = Common::HashCombine(hash, Common::ComputeHash64(bytes.data(), bytes.size()));
+        offset += bytes.size();
+    }
+    return !io_failed && offset == file_size && hash == staged_hash && file.Close();
 }
 
 bool ShaderDiskCache::CacheFile::SwitchMode(CacheOpMode mode) {
@@ -930,43 +1040,69 @@ bool ShaderDiskCache::CacheFile::SwitchMode(CacheOpMode mode) {
     if (curr_mode == CacheOpMode::APPEND) {
         append_worker.WaitForRequests();
     }
-
+    if (mode == CacheOpMode::NONE) {
+        if (curr_mode == CacheOpMode::READ || curr_mode == CacheOpMode::APPEND) {
+            if (!file.Close()) {
+                io_failed = true;
+            }
+        }
+        curr_mode = mode;
+        next_entry_id = SIZE_MAX;
+        std::vector<u8>{}.swap(cached_file_data);
+        return !io_failed;
+    }
+    // An unsuccessful read must not turn into a delete/recreate in Init().
+    if (io_failed && !(staging && mode == CacheOpMode::DELETE)) {
+        return false;
+    }
     switch (mode) {
     case CacheOpMode::READ: {
-        next_entry_id = SIZE_MAX; // Force reading entries again
+        next_entry_id = SIZE_MAX;
         cached_file_data_start = 0;
         cached_file_data.clear();
-        file.Close();
-        DropTornTail();
+        if (curr_mode == CacheOpMode::APPEND && !file.Close()) {
+            io_failed = true;
+            return false;
+        }
+        curr_mode = CacheOpMode::NONE;
         file = FileUtil::IOFile(filepath, "rb");
-        bool is_open = file.IsGood();
-        if (is_open) {
-            GetTotalEntries();
+        if (!file.IsGood()) {
+            io_failed = FileUtil::Exists(filepath);
+            return false;
+        }
+        if (!DropTornTail()) {
+            io_failed = true;
+            LOG_WARNING(Render_Vulkan, "Shader cache read uncertain, preserving {}", filepath);
+            return false;
+        }
+        GetTotalEntries();
+        if (io_failed) {
+            return false;
         }
         curr_mode = mode;
-        return is_open;
+        return true;
     }
     case CacheOpMode::APPEND: {
-        if (!SwitchMode(CacheOpMode::READ)) {
-            curr_mode = mode;
+        if (!SwitchMode(CacheOpMode::READ) || next_entry_id == SIZE_MAX || !file.Close()) {
+            io_failed = true;
+            curr_mode = CacheOpMode::NONE;
             return false;
         }
-        file.Close();
         cached_file_data_start = 0;
-        cached_file_data.clear();
-        curr_mode = mode;
-        if (next_entry_id == SIZE_MAX) {
-            // Cannot append if getting total items fails
+        std::vector<u8>{}.swap(cached_file_data);
+        file = FileUtil::IOFile(filepath, "ab");
+        if (!file.IsGood()) {
+            io_failed = true;
+            curr_mode = CacheOpMode::NONE;
             return false;
         }
-
-        file = FileUtil::IOFile(filepath, "ab");
-        return file.IsGood();
+        curr_mode = mode;
+        return true;
     }
     case CacheOpMode::DELETE: {
         next_entry_id = SIZE_MAX;
         cached_file_data_start = 0;
-        cached_file_data.clear();
+        std::vector<u8>{}.swap(cached_file_data);
         file.Close();
         curr_mode = mode;
         return FileUtil::Delete(filepath);
@@ -986,32 +1122,25 @@ bool ShaderDiskCache::CacheFile::SwitchMode(CacheOpMode mode) {
     return false;
 }
 
-bool ShaderDiskCache::CacheFile::ReadFromFileCached(void* dst, size_t position, size_t size) {
-    if (!dst || position + size > file_size) {
-        return false;
+std::span<const u8> ShaderDiskCache::CacheFile::ReadWindow(size_t position, size_t size) {
+    if (size == 0 || size > CacheEntry::MAX_ENTRY_SIZE || position > file_size ||
+        size > file_size - position) {
+        return {};
     }
-
     size_t offset = position - cached_file_data_start;
     if (position < cached_file_data_start || offset > cached_file_data.size() ||
         size > cached_file_data.size() - offset) {
-        if (size > CacheEntry::MAX_ENTRY_SIZE) {
-            return false;
-        }
-
-        size_t to_read = std::min<size_t>(CacheEntry::MAX_ENTRY_SIZE, file_size - position);
-
-        cached_file_data_start = position;
+        const size_t to_read = std::min<size_t>(CacheEntry::MAX_ENTRY_SIZE, file_size - position);
         cached_file_data.resize(to_read);
-
         if (file.ReadAtBytes(cached_file_data.data(), to_read, position) != to_read) {
-            return false;
+            io_failed = true;
+            cached_file_data.clear();
+            return {};
         }
-
+        cached_file_data_start = position;
         offset = 0;
     }
-
-    std::memcpy(dst, cached_file_data.data() + offset, size);
-    return true;
+    return {cached_file_data.data() + offset, size};
 }
 
 std::string ShaderDiskCache::GetVSFile(u64 title_id, bool is_temp) const {
@@ -1034,26 +1163,62 @@ std::string ShaderDiskCache::GetPLFile(u64 title_id, bool is_temp) const {
            (is_temp ? "_temp" : "") + ".vkch";
 }
 
-void ShaderDiskCache::ReplaceCache(CacheFile& old_file, std::unique_ptr<CacheFile>& new_file,
+bool ShaderDiskCache::ReplaceCache(CacheFile& old_file, std::unique_ptr<CacheFile>& new_file,
                                    const std::string& new_path, const std::string& path) {
-    // What is written to the new file is on its way to it on a thread of its own, entry by entry,
-    // which can take seconds. The old file only goes once all of it is there: an app that is
-    // closed meanwhile would otherwise be left with neither.
-    new_file->SwitchMode(CacheFile::CacheOpMode::READ);
+    const bool verified = new_file->VerifyReplacement();
     new_file.reset();
-    old_file.SwitchMode(CacheFile::CacheOpMode::DELETE);
-    FileUtil::Rename(new_path, path);
+    if (!verified || !old_file.SwitchMode(CacheFile::CacheOpMode::NONE)) {
+        FileUtil::Delete(new_path);
+        LOG_WARNING(Render_Vulkan, "Shader cache replacement rejected, preserving {}", path);
+        return false;
+    }
+    if (FileUtil::CanAtomicRename()) {
+        if (!FileUtil::Rename(new_path, path)) {
+            return false;
+        }
+        FileUtil::SyncDirectory(std::string(FileUtil::GetParentPath(path)));
+        return true;
+    }
+
+    // Android document providers may not support replacing an existing file.
+    const std::string backup = path + ".bak";
+    // At this point both the source and its replacement have been read.
+    if ((FileUtil::Exists(backup) && !FileUtil::Delete(backup)) ||
+        !FileUtil::Rename(path, backup)) {
+        return false;
+    }
+    if (!FileUtil::Rename(new_path, path) || !FileUtil::Exists(path)) {
+        if (!FileUtil::Exists(path) && !FileUtil::Rename(backup, path)) {
+            LOG_WARNING(Render_Vulkan, "Shader cache backup retained at {}", backup);
+        }
+        return false;
+    }
+    FileUtil::Delete(backup);
+    return true;
 }
 
-void ShaderDiskCache::RecoverCache(const std::string& new_path, const std::string& path) {
-    if (!FileUtil::Exists(path) && FileUtil::Exists(new_path)) {
-        LOG_WARNING(Render_Vulkan, "Shader cache {} is gone, taking {}", path, new_path);
-        FileUtil::Rename(new_path, path);
+bool ShaderDiskCache::RecoverCache(const std::string& new_path, const std::string& path) {
+    const std::string backup = path + ".bak";
+    if (FileUtil::Exists(path)) {
+        if (FileUtil::Exists(backup)) {
+            // An interrupted commit may leave both names. Keep the backup until
+            // the primary has been read successfully.
+            LOG_INFO(Render_Vulkan, "Shader cache backup present at {}", backup);
+        }
+        return true;
     }
+    if (FileUtil::Exists(backup)) {
+        return FileUtil::Rename(backup, path);
+    }
+    // Older versions could be interrupted between delete and rename.
+    return !FileUtil::Exists(new_path) || FileUtil::Rename(new_path, path);
 }
 
 bool ShaderDiskCache::RecreateCache(CacheFile& file, CacheFileType type) {
-    file.SwitchMode(CacheFile::CacheOpMode::RECREATE);
+    if (!file.SwitchMode(CacheFile::CacheOpMode::RECREATE)) {
+        LOG_WARNING(Render_Vulkan, "Shader cache unavailable, continuing in memory");
+        return false;
+    }
 
     std::array<char, 0x20> build_name{};
     size_t name_len = std::strlen(Common::g_build_fullname);
@@ -1107,7 +1272,9 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
 
     LOG_INFO(Render_Vulkan, "Loading VS disk shader cache for title {:016X}", title_id);
 
-    RecoverCache(GetVSFile(title_id, true), GetVSFile(title_id, false));
+    if (!RecoverCache(GetVSFile(title_id, true), GetVSFile(title_id, false))) {
+        return true; // Leave the backup intact. In-memory shaders remain available.
+    }
     vs_cache.SetFilePath(GetVSFile(title_id, false));
 
     if (!vs_cache.SwitchMode(CacheFile::CacheOpMode::READ)) {
@@ -1448,8 +1615,12 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
 
     if (regenerate_file) {
         // If we are regenerating, replace the old file with the new one.
-        ReplaceCache(vs_cache, regenerate_file, GetVSFile(title_id, true),
-                     GetVSFile(title_id, false));
+        if (!ReplaceCache(vs_cache, regenerate_file, GetVSFile(title_id, true),
+                          GetVSFile(title_id, false))) {
+            // Never append shaders for the new profile to the old cache or let
+            // Init recreate it after an unsuccessful replacement.
+            return true;
+        }
     }
 
     // Switch to append mode to receive new entries.
@@ -1470,7 +1641,9 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
 
     LOG_INFO(Render_Vulkan, "Loading FS disk shader cache for title {:016X}", title_id);
 
-    RecoverCache(GetFSFile(title_id, true), GetFSFile(title_id, false));
+    if (!RecoverCache(GetFSFile(title_id, true), GetFSFile(title_id, false))) {
+        return true; // Leave the backup intact. In-memory shaders remain available.
+    }
     fs_cache.SetFilePath(GetFSFile(title_id, false));
 
     if (!fs_cache.SwitchMode(CacheFile::CacheOpMode::READ)) {
@@ -1665,8 +1838,12 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
 
     if (regenerate_file) {
         // If we are regenerating, replace the old file with the new one.
-        ReplaceCache(fs_cache, regenerate_file, GetFSFile(title_id, true),
-                     GetFSFile(title_id, false));
+        if (!ReplaceCache(fs_cache, regenerate_file, GetFSFile(title_id, true),
+                          GetFSFile(title_id, false))) {
+            // Never append shaders for the new profile to the old cache or let
+            // Init recreate it after an unsuccessful replacement.
+            return true;
+        }
     }
 
     // Switch to append mode to receive new entries.
@@ -1687,7 +1864,9 @@ bool ShaderDiskCache::InitGSCache(const std::atomic_bool& stop_loading,
 
     LOG_INFO(Render_Vulkan, "Loading GS disk shader cache for title {:016X}", title_id);
 
-    RecoverCache(GetGSFile(title_id, true), GetGSFile(title_id, false));
+    if (!RecoverCache(GetGSFile(title_id, true), GetGSFile(title_id, false))) {
+        return true; // Leave the backup intact. In-memory shaders remain available.
+    }
     gs_cache.SetFilePath(GetGSFile(title_id, false));
 
     if (!gs_cache.SwitchMode(CacheFile::CacheOpMode::READ)) {
@@ -1893,8 +2072,12 @@ bool ShaderDiskCache::InitGSCache(const std::atomic_bool& stop_loading,
 
     if (regenerate_file) {
         // If we are regenerating, replace the old file with the new one.
-        ReplaceCache(gs_cache, regenerate_file, GetGSFile(title_id, true),
-                     GetGSFile(title_id, false));
+        if (!ReplaceCache(gs_cache, regenerate_file, GetGSFile(title_id, true),
+                          GetGSFile(title_id, false))) {
+            // Never append shaders for the new profile to the old cache or let
+            // Init recreate it after an unsuccessful replacement.
+            return true;
+        }
     }
 
     // Switch to append mode to receive new entries.

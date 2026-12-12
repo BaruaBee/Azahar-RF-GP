@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <boost/container/static_vector.hpp>
 #include "common/assert.h"
 #include "common/diagnostics.h"
 #include "common/hash.h"
@@ -432,7 +433,10 @@ std::optional<std::vector<vk::ClearRect>> RendererVulkan::UncoveredParts(
     struct Part {
         s32 left, top, right, bottom;
     };
-    std::vector<Part> parts{
+    // Two rectangular screens, each cutting every remaining part into at most
+    // four pieces. Keep the scratch lists on the stack for both display windows.
+    using Parts = boost::container::static_vector<Part, 4 * 4>;
+    Parts parts{
         Part{0, 0, static_cast<s32>(frame.width), static_cast<s32>(frame.height)}};
     const auto take_out = [&](const Common::Rectangle<u32>& screen) {
         // Where the screen comes to lie in the frame, see MakeOrthographicMatrix, only with pixels
@@ -461,7 +465,7 @@ std::optional<std::vector<vk::ClearRect>> RendererVulkan::UncoveredParts(
                            static_cast<s32>(std::ceil(box[1] * height - 0.01f)),
                            static_cast<s32>(std::floor(box[2] * width + 0.01f)),
                            static_cast<s32>(std::floor(box[3] * height + 0.01f))};
-        std::vector<Part> rest;
+        Parts rest;
         for (const Part& part : parts) {
             const Part both{std::max(part.left, covered.left), std::max(part.top, covered.top),
                             std::min(part.right, covered.right),
@@ -491,6 +495,7 @@ std::optional<std::vector<vk::ClearRect>> RendererVulkan::UncoveredParts(
         take_out(layout.bottom_screen);
     }
     std::vector<vk::ClearRect> rects;
+    rects.reserve(parts.size());
     for (const Part& part : parts) {
         rects.push_back(vk::ClearRect{
             .rect = vk::Rect2D{.offset = {part.left, part.top},
@@ -2137,13 +2142,15 @@ void RendererVulkan::ReportGpuTime() {
     }
     LOG_INFO(Render_Vulkan,
              "Host GPU, the last {} VBlanks in {:.1f} s: at work {:.0f}% of the time, {:.2f} ms a "
-             "VBlank, without the copies; main window: {}{}; scale {}x, upscaling {} at {}%",
+             "VBlank, without the copies; main window: {}{}; scale {}x, upscaling {} at {}%, "
+             "bottom scale {}x",
              REPORT_VBLANKS, wall / 1000.0, 100.0 * ms(reported_busy) / wall,
              ms(reported_busy) / REPORT_VBLANKS,
              window_text(main_present_window, reported_draws[0], reported_copies[0]), second,
              GetResolutionScaleFactor().Factor(),
              static_cast<u32>(Settings::values.screen_upscaling.GetValue()),
-             Settings::values.screen_upscaling_sharpness.GetValue());
+             Settings::values.screen_upscaling_sharpness.GetValue(),
+             GetBottomResolutionScaleFactor().Factor());
     if (const auto& counts = report_switches; counts.draws != 0) {
         const auto per = [](u32 value) { return static_cast<double>(value) / REPORT_VBLANKS; };
         LOG_INFO(

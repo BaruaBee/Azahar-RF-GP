@@ -463,6 +463,8 @@ private:
     PipelineInfo info;
     std::array<Shader*, 3> stages;
     bool is_pending{};
+    // Only touched by the thread requesting pipelines. Workers race for build_claimed.
+    bool urgent_queued{};
     /// Set by whoever builds the pipeline after it was queued: a worker, or a thread waiting
     std::atomic_flag build_claimed;
     /// The thread that builds it (BuilderId), for LetBuilderGo

@@ -394,6 +394,18 @@ bool GraphicsPipeline::TryBuild(bool wait_built, bool for_draw) {
     // The pipeline is currently being compiled. We can either wait for it
     // or skip the draw.
     if (is_pending) {
+        // A cache preload or async request can become a dependency of a real draw.
+        // Offer it to an urgent worker once, before the render thread has to build it.
+        if (wait_built && for_draw && !urgent_queued && urgent_worker != worker &&
+            !build_claimed.test(std::memory_order_relaxed)) {
+            urgent_queued = true;
+            urgent_worker->QueueWork([this] {
+                if (!build_claimed.test_and_set()) {
+                    RunAheadOfOtherBuilds();
+                    Build();
+                }
+            });
+        }
         return wait_built;
     }
 
@@ -430,7 +442,11 @@ bool GraphicsPipeline::TryBuild(bool wait_built, bool for_draw) {
     // starts at once (measured: 5 and 16 ms before a worker was free, with fragment stages
     // of 14 and 16 ms to build after that)
     const bool waited_for = wait_built && urgent_worker != worker;
+    urgent_queued = waited_for;
     (wait_built ? urgent_worker : worker)->QueueWork([this, waited_for, wait_built] {
+        if (build_claimed.test(std::memory_order_relaxed)) {
+            return;
+        }
         if (waited_for) {
             RunAheadOfOtherBuilds();
         } else {

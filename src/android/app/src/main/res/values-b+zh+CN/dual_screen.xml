@@ -1,0 +1,11 @@
+<resources>
+    <string name="bottom_resolution">下屏分辨率</string>
+    <string name="bottom_resolution_description">双屏适配按下屏画面尺寸限制渲染倍率。双屏节能将倍率上限降至适配值的 75%，向上取整到 0.25 倍。两种模式均不超过上屏倍率，未分屏时跟随上屏。仅适用于 Vulkan。</string>
+    <string name="bottom_resolution_same_as_top">跟随上屏</string>
+    <string name="bottom_resolution_1x">原生（320×240）</string>
+    <string name="bottom_resolution_fit">双屏适配（按下屏尺寸）</string>
+    <string name="bottom_resolution_economy">双屏节能（适配倍率的 75%）</string>
+    <string name="hitch_overlay_show">显示卡顿统计</string>
+    <string name="dynamic_resolution">动态分辨率</string>
+    <string name="dynamic_resolution_description">GPU 跟不上时降低倍率，负载下降后再提高。倍率切换时画面可能短暂停顿。仅适用于 Vulkan。</string>
+</resources>

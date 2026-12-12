@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <tsl/robin_map.h>
@@ -271,7 +272,8 @@ private:
         };
 
         CacheFile() = default;
-        CacheFile(const std::string& _filepath) : filepath(_filepath) {}
+        // Only regenerated files are staged and checked against the bytes submitted.
+        explicit CacheFile(const std::string& path) : staging{true}, filepath{path} {}
         ~CacheFile() {
             append_worker.WaitForRequests();
         }
@@ -307,20 +309,32 @@ private:
 
         bool SwitchMode(CacheOpMode mode);
 
-        /// Cuts off what follows the last complete entry of the file. An entry that was
-        /// being appended when the process was killed, which on Android can be at any
-        /// moment, is left half written, and a file that does not end in a whole entry is
-        /// taken for malformed and started afresh: everything the game had gathered in it,
-        /// gone for one entry.
-        void DropTornTail();
+        bool VerifyReplacement();
 
     private:
-        bool ReadFromFileCached(void* dst, size_t absolute_pos, size_t size);
+        bool DropTornTail();
+        bool Measure();
+        // The reader or the sole append worker owns these until WaitForRequests.
+        // A mode change must never erase evidence of a failed read or write.
+        bool io_failed{};
+        const bool staging{};
+        u64 staged_hash{};
+        // A view is valid until the next read. CacheEntry owns any retained data.
+        std::span<const u8> ReadWindow(size_t position, size_t size);
+        void FlushBatch();
+
+        // The single append worker owns the bytes and record count. Producers
+        // only publish the number of outstanding records, including this worker.
+        std::atomic<size_t> pending_appends{};
+        std::vector<u8> batch;
+        size_t batch_entries{};
+        static constexpr size_t BATCH_BYTES = 64 * 1024;
+        static constexpr size_t BATCH_ENTRIES = 4;
 
         CacheOpMode curr_mode = CacheOpMode::NONE;
         std::string filepath;
         FileUtil::IOFile file{};
-        size_t file_size;
+        size_t file_size{};
         size_t cached_file_data_start{};
         std::vector<u8> cached_file_data;
         std::atomic<size_t> next_entry_id = SIZE_MAX;
@@ -335,12 +349,11 @@ private:
     bool RecreateCache(CacheFile& file, CacheFileType type);
 
     /// Puts the file that was made anew in the place of the old one, once it is written out in full
-    void ReplaceCache(CacheFile& old_file, std::unique_ptr<CacheFile>& new_file,
+    bool ReplaceCache(CacheFile& old_file, std::unique_ptr<CacheFile>& new_file,
                       const std::string& new_path, const std::string& path);
 
-    /// Takes up a file that was made anew where that was cut short between the old one being deleted
-    /// and the new one taking its name
-    void RecoverCache(const std::string& new_path, const std::string& path);
+    /// Restore a backup left by an interrupted non-atomic replacement.
+    bool RecoverCache(const std::string& new_path, const std::string& path);
 
     bool InitVSCache(const std::atomic_bool& stop_loading,
                      const VideoCore::DiskResourceLoadCallback& callback);

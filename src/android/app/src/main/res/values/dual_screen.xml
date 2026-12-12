@@ -1,0 +1,4 @@
+<resources>
+    <string name="bottom_resolution_fit">Dual screen · Fit bottom display</string>
+    <string name="bottom_resolution_economy">Dual screen · Economy (75% of fit)</string>
+</resources>

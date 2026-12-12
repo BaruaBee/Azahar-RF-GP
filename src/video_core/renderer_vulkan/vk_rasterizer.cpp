@@ -255,6 +255,8 @@ void RasterizerVulkan::TickFrame() {
 #ifdef HAVE_LIBRETRO
     scheduler.WaitWorker();
 #endif
+    // The save deadline is measured in seconds. Poll it once per frame, not once per draw.
+    pipeline_cache.SaveDriverPipelineDiskCacheWhenDue();
     res_cache.TickFrame();
     runtime.FreeRetired();
     ++frame_count;

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <type_traits>
 #include <boost/container/small_vector.hpp>
 #include <boost/range/iterator_range.hpp>
@@ -122,7 +123,6 @@ void RasterizerCache<T>::TickFrame() {
     ServeLateReadbacks();
     custom_tex_manager.TickFrame();
     RunGarbageCollector();
-#ifdef CITRA_ENABLE_TRACE_MARKERS
     if (late_frame % 300 == 0) {
         LOG_INFO(HW_GPU,
                  "Surfaces in 300 VBlanks: {} taken over, {} of which the GPU was not through "
@@ -132,7 +132,6 @@ void RasterizerCache<T>::TickFrame() {
                  sentenced.size());
         taken_over = taken_over_early = made_new = made_new_waiting = 0;
     }
-#endif
 
     const auto new_filter = Settings::values.texture_filter.GetValue();
     if (filter != new_filter) [[unlikely]] {
@@ -217,23 +216,57 @@ void RasterizerCache<T>::RunGarbageCollector(bool at_once) {
     /// Frames (TickFrame, one a VBlank) a sentenced surface is kept for CreateSurface to take
     /// over: a game at 15 fps asks for a target again four VBlanks after it gave it up
     static constexpr u64 SENTENCED_FRAMES = 8;
+    // Sentence appends in frame order. Refreshing the Vulkan timeline can enter the driver.
+    if (sentenced.empty() ||
+        (!at_once && late_frame - sentenced.front().frame < SENTENCED_FRAMES)) {
+        return;
+    }
     const u64 resource_free_tick = runtime.GetResourceFreeTick();
+    boost::container::small_vector<SurfaceId, 16> ready;
     for (auto it = sentenced.begin(); it != sentenced.end();) {
+        if (!at_once && late_frame - it->frame < SENTENCED_FRAMES) {
+            break;
+        }
         const SurfaceId surface_id = it->surface_id;
         const u64 resource_last_used_tick = it->last_used_tick;
-        // Tick-values less than or equal to the current resource-tick are possibly still in-use.
-        // Tick-values larger than the current resource-tick are not being utilized anymore and can
-        // be safely deleted.
+        // Only ticks strictly below the completed bound may be retired.
         if (resource_free_tick <= resource_last_used_tick ||
-            (!at_once && late_frame - it->frame < SENTENCED_FRAMES) ||
-            runtime.StillNeeded(slot_surfaces[surface_id])) {
+            runtime.StillNeeded(slot_surfaces[surface_id], resource_free_tick)) {
             // Resource is still in-use, skip deletion
             it++;
             continue;
         }
-        RemoveFramebuffers(surface_id);
-        slot_surfaces.erase(surface_id);
+        ready.push_back(surface_id);
         it = sentenced.erase(it);
+    }
+    if (ready.empty()) {
+        return;
+    }
+    // Drop all referencing framebuffers before releasing their images. Preserve
+    // surface destruction order so the slot allocator sees the same free list.
+    // Small retirements are cheaper to scan directly than to sort and binary search.
+    if (ready.size() <= 4) {
+        for (const auto id : ready) {
+            RemoveFramebuffers(id);
+        }
+    } else if (!framebuffers.empty()) {
+        auto ids = ready;
+        std::sort(ids.begin(), ids.end());
+        const auto removing = [&](SurfaceId id) {
+            return std::binary_search(ids.begin(), ids.end(), id);
+        };
+        for (auto it = framebuffers.begin(); it != framebuffers.end();) {
+            const auto& params = it->first;
+            if (removing(params.color_id) || removing(params.depth_id)) {
+                slot_framebuffers.erase(it->second);
+                it = framebuffers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const auto id : ready) {
+        slot_surfaces.erase(id);
     }
 }
 
@@ -2845,7 +2878,8 @@ SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
     last_target.valid = false;
     surface_set_epoch++;
     const SurfaceId surface_id = [&] {
-        const u64 resource_free_tick = runtime.GetResourceFreeTick();
+        u64 resource_free_tick = 0;
+        bool saw_match = false;
         const auto matches = [&](const auto& entry) {
             const Surface& candidate = slot_surfaces[entry.surface_id];
             return
@@ -2858,28 +2892,35 @@ SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
                 // Its sample count is equal or less than the incoming texture
                 && (candidate.sample_count <= params.sample_count);
         };
-        // Try to find a matching texture in the deletion queue that the texture-runtime is
-        // completely done with
-        auto it = std::find_if(sentenced.begin(), sentenced.end(), [&](const auto& entry) {
-            return resource_free_tick > entry.last_used_tick && matches(entry);
-        });
-        // Otherwise the one that was given up first, and has exactly the images that are needed,
-        // although the GPU is not through with it. A game that fills its targets' memory gives
-        // each of them up every frame, and a GPU that is kept busy is through with nothing of
-        // that for a frame or two: at a high resolution a new image for every target of those
-        // frames was hundreds of megabytes.
-        if (it == sentenced.end()) {
-            it = std::find_if(sentenced.begin(), sentenced.end(), [&](const auto& entry) {
-                const Surface& candidate = slot_surfaces[entry.surface_id];
-                return matches(entry) && candidate.res_scale == params.res_scale &&
-                       candidate.sample_count == params.sample_count &&
-                       runtime.MayTakeOverNow(candidate);
-            });
-            if (it != sentenced.end()) {
-                taken_over_early++;
+        // Scan once. Prefer the first finished match, remembering the oldest safe exact
+        // match in flight as a fallback. A miss needs no Vulkan timeline refresh at all.
+        auto it = sentenced.end();
+        auto early = sentenced.end();
+        for (auto cur = sentenced.begin(); cur != sentenced.end(); ++cur) {
+            if (!matches(*cur)) {
+                continue;
             }
-        } else {
-            taken_over++;
+            if (!saw_match) {
+                resource_free_tick = runtime.GetResourceFreeTick();
+                saw_match = true;
+            }
+            if (resource_free_tick > cur->last_used_tick) {
+                it = cur;
+                ++taken_over;
+                break;
+            }
+            if (early == sentenced.end()) {
+                const Surface& candidate = slot_surfaces[cur->surface_id];
+                if (candidate.res_scale == params.res_scale &&
+                    candidate.sample_count == params.sample_count &&
+                    runtime.MayTakeOverNow(candidate)) {
+                    early = cur;
+                }
+            }
+        }
+        if (it == sentenced.end() && early != sentenced.end()) {
+            it = early;
+            ++taken_over_early;
         }
         // If a matching texture was found in the deletion queue, recycle it.
         if (it != sentenced.end()) {
@@ -2897,7 +2938,7 @@ SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
         }
         if (params.type != SurfaceType::Texture) {
             made_new++;
-            if (std::ranges::any_of(sentenced, matches)) {
+            if (saw_match) {
                 made_new_waiting++;
             }
         }

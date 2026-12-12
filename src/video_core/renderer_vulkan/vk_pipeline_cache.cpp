@@ -710,6 +710,9 @@ void PipelineCache::NoteNewPipeline() {
 }
 
 void PipelineCache::SaveDriverPipelineDiskCacheWhenDue() {
+    if (!curr_disk_cache || !Settings::values.use_disk_shader_cache) {
+        return;
+    }
     if (unsaved_pipelines == 0) [[likely]] {
         // What the optimizer built since, once it has been done for a while, or once a good
         // number has gathered: a long list keeps it at work for a minute or two, and a session
@@ -851,7 +854,6 @@ GraphicsPipeline* PipelineCache::FindPipeline(PipelineInfo& info, bool wait_buil
         std::memcmp(&info.state, &current_info.state, sizeof(info.state)) == 0;
     GraphicsPipeline* const pipeline =
         same_as_before ? current_pipeline : curr_disk_cache->GetPipeline(info);
-    SaveDriverPipelineDiskCacheWhenDue();
     if (!pipeline->IsDone() && !pipeline->TryBuild(wait_built, for_draw)) {
         return nullptr;
     }

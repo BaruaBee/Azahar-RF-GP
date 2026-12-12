@@ -168,6 +168,12 @@ public:
         current_program_id = program_id;
     }
 
+    /// Stores the driver's pipeline cache some time after new pipelines came up, on a worker.
+    /// The cache is otherwise only stored when the emulation shuts down in an orderly way,
+    /// which on Android is the exception: what the driver compiled would be compiled again in
+    /// the next session.
+    void SaveDriverPipelineDiskCacheWhenDue();
+
     void SetAccurateMul(bool _accurate_mul) {
         profile.enable_accurate_mul = _accurate_mul;
     }
@@ -184,12 +190,6 @@ private:
 
     /// A pipeline that is not in the caches on disk yet was requested
     void NoteNewPipeline();
-
-    /// Stores the driver's pipeline cache some time after new pipelines came up, on a worker.
-    /// The cache is otherwise only stored when the emulation shuts down in an orderly way,
-    /// which on Android is the exception: what the driver compiled would be compiled again in
-    /// the next session.
-    void SaveDriverPipelineDiskCacheWhenDue();
 
     /// Where pipelines go away (a save state is loaded, the game ends, another title's caches
     /// are taken): what the optimizer has not begun is taken off its list, and the pipeline it

@@ -325,7 +325,7 @@ public:
     }
     /// Whether the images of a surface the cache is done with are still read: by a blit that
     /// waits, or by one the GPU may not have finished
-    bool StillNeeded(Surface& surface);
+    bool StillNeeded(Surface& surface, u64 free_tick);
     /// Whether a surface the cache is done with may be used for another one although the GPU is
     /// not through with what it was used for. What comes next is recorded behind that, into the
     /// same queue and with the same barriers as for a target that is drawn to again without

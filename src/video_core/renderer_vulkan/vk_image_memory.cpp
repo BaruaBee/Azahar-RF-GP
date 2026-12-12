@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#include <algorithm>
 #include <chrono>
 #include "common/logging/log.h"
 #include "common/thread.h"
@@ -68,7 +69,7 @@ ImageMemory::~ImageMemory() {
              made, not_here, waits);
 }
 
-bool ImageMemory::MakeBlock(Block& block, const char* how) {
+VkResult ImageMemory::MakeBlock(Block& block, const char* how) {
     const VkDevice device = instance.GetDevice();
     const auto start = std::chrono::steady_clock::now();
     const VkMemoryAllocateInfo memory_info = {
@@ -81,18 +82,19 @@ bool ImageMemory::MakeBlock(Block& block, const char* how) {
     if (result != VK_SUCCESS) {
         LOG_WARNING(Render_Vulkan, "Image memory: the driver gave no block ({})",
                     static_cast<int>(result));
-        return false;
+        return result;
     }
     const VmaVirtualBlockCreateInfo book_info = {
         .size = BLOCK_SIZE,
     };
-    if (vmaCreateVirtualBlock(&book_info, &block.book) != VK_SUCCESS) {
+    const VkResult book_result = vmaCreateVirtualBlock(&book_info, &block.book);
+    if (book_result != VK_SUCCESS) {
         VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(device, block.memory, nullptr);
-        return false;
+        return book_result;
     }
     LOG_INFO(Render_Vulkan, "Image memory: a block of {} MiB from the driver in {:.1f} ms, {}",
              BLOCK_SIZE >> 20, MsSince(start), how);
-    return true;
+    return VK_SUCCESS;
 }
 
 void ImageMemory::FreeBlock(const Block& block) {
@@ -108,7 +110,6 @@ void ImageMemory::Work() {
         if (stop) {
             // (Whoever waits for a block is not left waiting)
             growing = false;
-            failed = true;
             grown.notify_all();
             return;
         }
@@ -125,13 +126,15 @@ void ImageMemory::Work() {
         // The call into the kernel, with nothing locked
         lock.unlock();
         Block block{};
-        const bool ok = MakeBlock(block, "ahead of need");
+        const VkResult result = MakeBlock(block, "ahead of need");
         lock.lock();
-        if (ok) {
+        if (result == VK_SUCCESS) {
             blocks.push_back(block);
             free_bytes += BLOCK_SIZE;
         } else {
-            failed = true;
+            growth_disabled = true;
+            LOG_WARNING(Render_Vulkan, "Image pool growth disabled after allocation error {}",
+                        static_cast<int>(result));
         }
         growing = false;
         grown.notify_all();
@@ -203,9 +206,21 @@ bool ImageMemory::Create(const VkImageCreateInfo& info, VkImage& image, ImagePla
         while (true) {
             Block* in = nullptr;
             for (Block& block : blocks) {
-                if (vmaVirtualAllocate(block.book, &want, &place.part, &offset) == VK_SUCCESS) {
+                if (need.size > BLOCK_SIZE - block.used ||
+                    (block.miss_size && need.size >= block.miss_size &&
+                     need.alignment >= block.miss_alignment)) {
+                    continue;
+                }
+                const VkResult fit = vmaVirtualAllocate(block.book, &want, &place.part, &offset);
+                if (fit == VK_SUCCESS) {
                     in = &block;
                     break;
+                }
+                // Vulkan image alignments are powers of two. A stricter alignment and
+                // larger size cannot fit a hole that failed this allocation.
+                if (fit == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                    block.miss_size = need.size;
+                    block.miss_alignment = need.alignment;
                 }
             }
             if (in) {
@@ -214,7 +229,7 @@ bool ImageMemory::Create(const VkImageCreateInfo& info, VkImage& image, ImagePla
                 place.size = need.size;
                 break;
             }
-            if (failed) {
+            if (stop || growth_disabled) {
                 place = {};
                 lock.unlock();
                 return give_up();
@@ -224,29 +239,23 @@ bool ImageMemory::Create(const VkImageCreateInfo& info, VkImage& image, ImagePla
                 waits++;
                 wait_start = std::chrono::steady_clock::now();
             }
-            if (growing) {
-                // More at once than was kept ahead: the block under way is waited for
-                grown.wait(lock, [this] { return !growing; });
-                continue;
+            // A single owner for growth prevents overlapping 64 MiB requests
+            // if several images hit fragmented blocks together.
+            if (!growing) {
+                growing = true;
+                wake.notify_one();
             }
-            // Nothing under way (what is free is in pieces too small): asked for here
-            lock.unlock();
-            Block block{};
-            const bool ok = MakeBlock(block, "by the thread that needs it");
-            lock.lock();
-            if (!ok) {
-                failed = true;
-                continue;
-            }
-            blocks.push_back(block);
-            free_bytes += BLOCK_SIZE;
+            grown.wait(lock, [this] { return !growing || stop; });
         }
         if (waited) {
             waited_ms = MsSince(wait_start);
         }
         free_bytes -= need.size;
         made++;
-        if (free_bytes < HEADROOM && !growing && !failed) {
+        // Colour/depth targets arrive in bursts. Aim for space for the next pair,
+        // bounded by one block. Keep the original headroom for smaller textures.
+        const VkDeviceSize reserve = std::min(BLOCK_SIZE, std::max(HEADROOM, 2 * need.size));
+        if (free_bytes < reserve && !growing && !stop && !growth_disabled) {
             growing = true;
             wake.notify_one();
         }
@@ -275,6 +284,8 @@ void ImageMemory::Destroy(VkImage image, ImagePlace& place) {
         }
         vmaVirtualFree(it->book, place.part);
         it->used -= place.size;
+        it->miss_size = 0;
+        it->miss_alignment = 0;
         free_bytes += place.size;
         // A block left empty goes back to the driver once there is a block's worth free beside
         // it and the headroom: given back sooner, it would be asked for again at the next image
