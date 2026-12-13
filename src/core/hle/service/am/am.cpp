@@ -6,9 +6,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO_VFS)
+#include <fcntl.h>
+#endif
 #include <cryptopp/aes.h>
 #include <cryptopp/modes.h>
 #include <fmt/format.h>
@@ -126,6 +131,8 @@ class CIAFile::VerificationState {
 public:
     // Hash of each content as received, after the title key decryption.
     std::vector<CryptoPP::SHA256> content_hash;
+    // Logical output, after decoding and before optional on-disk compression.
+    std::vector<CryptoPP::SHA256> staged_hash;
 };
 
 NCCHCryptoFile::NCCHCryptoFile(const std::string& out_file, bool encrypted_content) {
@@ -154,8 +161,16 @@ void NCCHCryptoFile::Write(const u8* buffer, std::size_t length) {
     if (is_error)
         return;
 
+    const auto append = [&](const void* data, std::size_t bytes) {
+        if (is_error || !bytes) return;
+        if (file->WriteBytes(static_cast<const u8*>(data), bytes) != bytes) {
+            is_error = true;
+            return;
+        }
+        if (on_output) on_output(static_cast<const u8*>(data), bytes);
+    };
     if (is_not_ncch) {
-        file->WriteBytes(buffer, length);
+        append(buffer, length);
         return;
     }
 
@@ -173,8 +188,8 @@ void NCCHCryptoFile::Write(const u8* buffer, std::size_t length) {
         if (FileUtil::MakeMagic('N', 'C', 'C', 'H') != ncch_header.magic) {
             // Most likely DS contents, store without additional operations
             is_not_ncch = true;
-            file->WriteBytes(&ncch_header, sizeof(ncch_header));
-            file->WriteBytes(buffer, length);
+            append(&ncch_header, sizeof(ncch_header));
+            append(buffer, length);
             return;
         }
 
@@ -338,7 +353,7 @@ void NCCHCryptoFile::Write(const u8* buffer, std::size_t length) {
 
         u8 prev_crypto = ncch_header.no_crypto;
         ncch_header.no_crypto.Assign(1);
-        file->WriteBytes(&ncch_header, sizeof(ncch_header));
+        append(&ncch_header, sizeof(ncch_header));
         written += sizeof(ncch_header);
         ncch_header.no_crypto.Assign(prev_crypto);
     }
@@ -369,7 +384,7 @@ void NCCHCryptoFile::Write(const u8* buffer, std::size_t length) {
         if (!reg.has_value()) {
             // This file has no encryption
             size_t to_write = length;
-            file->WriteBytes(buffer, to_write);
+            append(buffer, to_write);
             RegisterExheader(written, buffer, to_write);
             written += to_write;
             buffer += to_write;
@@ -378,7 +393,7 @@ void NCCHCryptoFile::Write(const u8* buffer, std::size_t length) {
             if (written < reg->offset) {
                 // Not inside a crypto region
                 size_t to_write = std::min(length, reg->offset - written);
-                file->WriteBytes(buffer, to_write);
+                append(buffer, to_write);
                 RegisterExheader(written, buffer, to_write);
                 written += to_write;
                 buffer += to_write;
@@ -413,7 +428,7 @@ void NCCHCryptoFile::Write(const u8* buffer, std::size_t length) {
                         d.Seek(offset);
                     }
                     d.ProcessData(temp.data(), buffer, to_write);
-                    file->WriteBytes(temp.data(), to_write);
+                    append(temp.data(), to_write);
                     RegisterExheader(written, temp.data(), to_write);
 
                     if (reg->type == CryptoRegion::EXEFS_HDR) {
@@ -443,7 +458,7 @@ void NCCHCryptoFile::Write(const u8* buffer, std::size_t length) {
                         }
                     }
                 } else {
-                    file->WriteBytes(buffer, to_write);
+                    append(buffer, to_write);
                     RegisterExheader(written, buffer, to_write);
                 }
                 written += to_write;
@@ -530,7 +545,7 @@ CIAFile::InstallResult CIAFile::WriteTicket() {
     }
 
     auto& ticket = container.GetTicket();
-    if (do_signature_checks) {
+    if (do_signature_checks || (plus_game && decryption_authorized)) {
         // Personalized tickets are only valid on the console they were issued to.
         if (ticket.GetConsoleID() != 0) {
             if (!ticket.IsPersonal()) {
@@ -542,10 +557,12 @@ CIAFile::InstallResult CIAFile::WriteTicket() {
                 return res;
             }
         }
-        res.result = VerifyTicket(ticket);
-        if (res.result.IsError()) {
-            LOG_ERROR(Service_AM, "Ticket of the CIA does not verify.");
-            return res;
+        if (do_signature_checks) {
+            res.result = VerifyTicket(ticket);
+            if (res.result.IsError()) {
+                LOG_ERROR(Service_AM, "Ticket of the CIA does not verify.");
+                return res;
+            }
         }
     }
     auto ticket_path = GetTicketPath(ticket.GetTitleID(), ticket.GetTicketID());
@@ -699,9 +716,21 @@ CIAFile::PreparedTitleMetadata CIAFile::PrepareTitleMetadata(Service::FS::MediaT
         FileSys::TitleMetadata check;
         if (check.Load(tmd_path) != Loader::ResultStatus::Success ||
             check.GetTitleID() != tmd.GetTitleID() ||
+            check.GetTitleVersion() != tmd.GetTitleVersion() ||
             check.GetContentCount() != tmd.GetContentCount()) {
             res.result = FileSys::ResultFileNotFound;
             return prepared;
+        }
+        // Compare the saved manifest to the incoming one, including patched
+        // titles. Never compare the patched payload to the original release.
+        for (std::size_t i = 0; i < tmd.GetContentCount(); ++i) {
+            if (check.GetContentIDByIndex(i) != tmd.GetContentIDByIndex(i) ||
+                check.GetContentTypeByIndex(i) != tmd.GetContentTypeByIndex(i) ||
+                check.GetContentSizeByIndex(i) != tmd.GetContentSizeByIndex(i) ||
+                check.GetContentHashByIndex(i) != tmd.GetContentHashByIndex(i)) {
+                res.result = FileSys::ResultFileNotFound;
+                return prepared;
+            }
         }
         // Derive paths from the staged metadata; live metadata still describes the old title.
         const auto target = ManagedFolder(tmd_folder, tmd);
@@ -767,7 +796,8 @@ void CIAFile::PrepareContentPaths(Service::FS::MediaType media_type,
 CIAFile::InstallResult CIAFile::WriteTitleMetadata(std::span<const u8> tmd_data,
                                                    std::size_t offset) {
     return ApplyTitleMetadata(
-        PrepareTitleMetadata(media_type, is_update, tmd_data, offset, do_signature_checks, transaction));
+        PrepareTitleMetadata(media_type, is_update, tmd_data, offset,
+                             do_signature_checks, transaction));
 }
 
 CIAFile::InstallResult CIAFile::ApplyTitleMetadata(PreparedTitleMetadata&& prepared) {
@@ -787,12 +817,17 @@ ResultVal<std::size_t> CIAFile::WriteContentData(u64 offset, std::size_t length,
     // has been written since we might get a written buffer which contains multiple .app
     // contents or only part of a larger .app's contents.
     const u64 offset_max = offset + length;
+    // Included contents are packed in index order. Avoid rescanning the entire
+    // prefix for every remaining entry of a multi-content CIA on each write.
+    u64 next = content_written.empty() ? 0 : container.GetContentOffset();
     for (std::size_t i = 0; i < content_written.size(); i++) {
-        if (content_written[i] < container.GetContentSize(i)) {
-            // The size, minimum unwritten offset, and maximum unwritten offset of this content
-            const u64 size = container.GetContentSize(i);
-            const u64 range_min = container.GetContentOffset(i) + content_written[i];
-            const u64 range_max = container.GetContentOffset(i) + size;
+        if (transaction && next >= offset_max) break;
+        const u64 start = next;
+        const u64 size = container.GetContentSize(i);
+        next += size;
+        if (content_written[i] < size) {
+            const u64 range_min = start + content_written[i];
+            const u64 range_max = next;
 
             // The unwritten range for this content is beyond the buffered data we have
             // or comes before the buffered data we have, so skip this content ID.
@@ -826,6 +861,11 @@ ResultVal<std::size_t> CIAFile::WriteContentData(u64 offset, std::size_t length,
                     std::make_unique<NCCHCryptoFile>(content_file_paths[i],
                                                       decryption_authorized && !plus_local);
                 current_content_file->decryption_authorized = decryption_authorized;
+                if (read_back) {
+                    current_content_file->on_output = [this, i](const u8* bytes, std::size_t n) {
+                        verification_state->staged_hash[i].Update(bytes, n);
+                    };
+                }
 
                 current_content_install_result.type = InstallResult::Type::APP;
                 current_content_install_result.install_full_path = content_file_paths[i];
@@ -855,7 +895,8 @@ ResultVal<std::size_t> CIAFile::WriteContentData(u64 offset, std::size_t length,
                 chunk = decrypted.data();
             }
 
-            if ((do_signature_checks || check_replacement) && i < verification_state->content_hash.size()) {
+            if ((do_signature_checks || check_replacement) &&
+                i < verification_state->content_hash.size()) {
                 verification_state->content_hash[i].Update(chunk, available_to_write);
             }
 
@@ -871,9 +912,12 @@ ResultVal<std::size_t> CIAFile::WriteContentData(u64 offset, std::size_t length,
 
             if (transaction && content_written[i] + available_to_write == size) {
                 // Tiny non-NCCH payloads may still be entirely in the header scratch buffer.
-                if (file.header_size < sizeof(NCCH_Header) &&
-                    file.file->WriteBytes(&file.ncch_header, file.header_size) != file.header_size) {
-                    return FileSys::ResultFileNotFound;
+                if (file.header_size < sizeof(NCCH_Header)) {
+                    if (file.file->WriteBytes(&file.ncch_header, file.header_size) != file.header_size)
+                        return FileSys::ResultFileNotFound;
+                    if (file.on_output) {
+                        file.on_output(reinterpret_cast<const u8*>(&file.ncch_header), file.header_size);
+                    }
                 }
                 if (!file.file->Flush() || file.file->GetSize() != size) {
                     return FileSys::ResultFileNotFound;
@@ -886,19 +930,21 @@ ResultVal<std::size_t> CIAFile::WriteContentData(u64 offset, std::size_t length,
             LOG_DEBUG(Service_AM, "Wrote {} to content {}, total {}", available_to_write, i,
                       content_written[i]);
 
-            // Plain replacements still need to match the incoming TMD. Keep all
-            // existing signature checks for encrypted imports and HLE unchanged.
+            // Keep the RF digest check for non-game replacements. For local games
+            // compare staged bytes with the actual output, not a pre-patch hash.
             if (check_replacement && !do_signature_checks && content_written[i] == size) {
                 std::array<u8, CryptoPP::SHA256::DIGESTSIZE> digest{};
                 verification_state->content_hash[i].Final(digest.data());
                 if (digest != tmd.GetContentHashByIndex(i)) {
                     verification_failed = true;
+                    verification_failure = "content_hash";
                     return ResultVerificationFailed;
                 }
             }
 
             // The am module finishes each content as soon as all of it is written.
             if (do_signature_checks && content_written[i] == size) {
+                verification_failure = "content_signature";
                 const Result verify_result = VerifyContent(static_cast<u16>(i));
                 if (verify_result.IsError()) {
                     current_content_install_result.result = verify_result;
@@ -980,18 +1026,21 @@ ResultVal<std::size_t> CIAFile::Write(u64 offset, std::size_t length, bool flush
                 return Result(ErrCodes::InvalidCIAHeader, ErrorModule::AM,
                               ErrorSummary::InvalidArgument, ErrorLevel::Permanent);
             }
+            verification_failure = "certificate";
             const Result cert_result =
                 ImportCertificates(std::span<const u8>(data).subspan(cert_offset, cert_size));
             if (cert_result.IsError()) {
                 return cert_result;
             }
         }
+        verification_failure = "ticket";
         InstallResult result = WriteTicket();
         install_results.push_back(result);
         if (result.result.IsError()) {
             return result.result;
         }
 
+        verification_failure = "metadata_signature";
         result = WriteTitleMetadata(data, container.GetTitleMetadataOffset());
         install_results.push_back(result);
         if (result.result.IsError()) {
@@ -1025,12 +1074,14 @@ Result CIAFile::ApplyContentPreparation(PreparedTitleMetadata&& prepared) {
     current_content_index = -1;
     content_file_paths = std::move(prepared.content_paths);
 
-    check_replacement = transaction && is_update && !from_cdn;
+    if (read_back) verification_state->staged_hash.resize(content_count);
+    check_replacement = transaction && is_update && !from_cdn && !plus_game;
+    if ((transaction || do_signature_checks) &&
+        container.GetTicket().GetTitleID() != tmd.GetTitleID()) {
+        LOG_ERROR(Service_AM, "Ticket and title metadata are for different titles.");
+        return ResultESInvalidArgument;
+    }
     if (do_signature_checks || check_replacement) {
-        if (container.GetTicket().GetTitleID() != tmd.GetTitleID()) {
-            LOG_ERROR(Service_AM, "Ticket and title metadata are for different titles.");
-            return ResultESInvalidArgument;
-        }
         verification_state->content_hash.clear();
         verification_state->content_hash.resize(content_count);
     }
@@ -1204,6 +1255,7 @@ Result CIAFile::VerifyContent(u16 content_index) {
     std::array<u8, CryptoPP::SHA256::DIGESTSIZE> digest;
     verification_state->content_hash[content_index].Final(digest.data());
     if (digest != tmd.GetContentHashByIndex(content_index)) {
+        verification_failure = "content_hash";
         LOG_ERROR(Service_AM, "Content {} hash does not match the title metadata", content_index);
         verification_failed = true;
         return ResultVerificationFailed;
@@ -1253,15 +1305,19 @@ bool CIAFile::Close() {
     if (is_cancel || verification_failed) {
         complete = false;
     } else {
-        complete =
-            from_cdn ? is_done
-                     : (install_state >= CIAInstallState::TMDLoaded &&
-                        content_written.size() == container.GetTitleMetadata().GetContentCount() &&
-                        std::all_of(content_written.begin(), content_written.end(),
-                                    [this, i = 0](auto& bytes_written) mutable {
-                                        return bytes_written >=
-                                               container.GetContentSize(static_cast<u16>(i++));
-                                    }));
+        complete = from_cdn ? is_done
+                            : (install_state >= CIAInstallState::TMDLoaded &&
+                               content_written.size() == container.GetTitleMetadata().GetContentCount());
+        // A standard algorithm may copy a stateful predicate. Bind byte counts
+        // to their actual content indices, even with omitted DLC entries.
+        if (!from_cdn && complete) {
+            for (std::size_t i = 0; i < content_written.size(); ++i) {
+                if (content_written[i] < container.GetContentSize(i)) {
+                    complete = false;
+                    break;
+                }
+            }
+        }
     }
 
     if (transaction) {
@@ -1818,6 +1874,73 @@ static std::string DescribeInstall(const FileSys::CIAContainer& cia, u64 bytes) 
                        cia.GetTitleMetadata().GetTitleVersion(), bytes, installed, fingerprint, name);
 }
 
+static bool IsLocalGameImport(u64 title_id) {
+    const u64 category = title_id >> 32;
+    return category == 0x00040000 || category == TID_HIGH_UPDATE || category == TID_HIGH_DLC;
+}
+
+// Check the installation, not the publisher's original content. A translated
+// CIA may intentionally retain the hashes of its original release.
+bool CIAFile::CheckStagedFiles(const FileSys::CIAContainer& expected,
+                                const std::function<bool()>& keep_running) {
+    const auto& meta = container.GetTitleMetadata();
+    const auto& preview = expected.GetTitleMetadata();
+    if (!transaction || !read_back || !is_closed || verification_failed || from_cdn ||
+        meta.GetTitleID() != preview.GetTitleID() ||
+        meta.GetTitleVersion() != preview.GetTitleVersion() ||
+        meta.GetContentCount() != preview.GetContentCount() ||
+        container.GetTicket().GetTicketID() != expected.GetTicket().GetTicketID()) return false;
+    std::vector<u8> buffer(1024 * 1024);
+    for (std::size_t i = 0; i < meta.GetContentCount(); ++i) {
+        const u64 size = expected.GetContentSize(i);
+        if (!keep_running() || size != container.GetContentSize(i) ||
+            meta.GetContentIDByIndex(i) != preview.GetContentIDByIndex(i) ||
+            meta.GetContentTypeByIndex(i) != preview.GetContentTypeByIndex(i) ||
+            meta.GetContentSizeByIndex(i) != preview.GetContentSizeByIndex(i) ||
+            meta.GetContentHashByIndex(i) != preview.GetContentHashByIndex(i)) return false;
+        if (!size) continue;
+        std::unique_ptr<FileUtil::IOFileBase> file =
+            std::make_unique<FileUtil::IOFile>(content_file_paths[i], "rb");
+        if (!file->IsOpen()) return false;
+        if (decryption_authorized && !plus_local) {
+            file = HW::UniqueData::OpenUniqueCryptoFile(
+                std::move(file), "rb", HW::UniqueData::UniqueCryptoFileID::NCCH);
+            if (!file || !file->IsOpen()) return false;
+        }
+        if (Settings::values.compress_cia_installs) {
+            if (!FileUtil::Z3DSReadIOFile::IsZ3DSIOFile(file.get())) return false;
+            file = std::make_unique<FileUtil::Z3DSReadIOFile>(std::move(file));
+        }
+        if (!file->IsOpen() || file->GetSize() != size || !file->Seek(0, SEEK_SET)) return false;
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO_VFS)
+        // Only raw byte offsets are meaningful for kernel readahead. Leave
+        // transformed streams alone. Hints never replace a read or digest check.
+        const int fd = (!Settings::values.compress_cia_installs &&
+                        (!decryption_authorized || plus_local)) ? file->GetFd() : -1;
+        bool prefetch = fd >= 0 && size >= 4 * buffer.size() &&
+                        ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL) == 0;
+#endif
+        CryptoPP::SHA256 hash;
+        for (u64 left = size; left;) {
+            const auto n = static_cast<std::size_t>(std::min<u64>(left, buffer.size()));
+            if (!keep_running() || file->ReadBytes(buffer.data(), n) != n) return false;
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO_VFS)
+            if (prefetch && left > n) {
+                prefetch = ::posix_fadvise(fd, size - left + n, std::min<u64>(left - n, n),
+                                           POSIX_FADV_WILLNEED) == 0;
+            }
+#endif
+            hash.Update(buffer.data(), n);
+            left -= n;
+        }
+        std::array<u8, CryptoPP::SHA256::DIGESTSIZE> written{}, checked{};
+        verification_state->staged_hash[i].Final(written.data());
+        hash.Final(checked.data());
+        if (written != checked || !file->IsGood()) return false;
+    }
+    return true;
+}
+
 std::string InspectCIA(const std::string& path) {
     std::unique_ptr<FileUtil::IOFileBase> file = std::make_unique<FileUtil::IOFile>(path, "rb");
     if (!file->IsOpen()) {
@@ -1867,6 +1990,9 @@ InstallStatus InstallCIA(const std::string& path,
             if (!in_file->Seek(0, SEEK_SET)) {
                 return InstallStatus::ErrorInvalid;
             }
+            const auto title_id = container.GetTitleMetadata().GetTitleID();
+            const bool local_game = control && IsLocalGameImport(title_id);
+            bool replacing = false;
             InstallTransaction batch;
             Service::AM::CIAFile installFile(
                 Core::System::GetInstance(),
@@ -1877,71 +2003,137 @@ InstallStatus InstallCIA(const std::string& path,
                     control->error(batch.Conflict() ? "conflict" : "invalid");
                     return InstallStatus::ErrorInvalid;
                 }
-                if (!batch.Begin(control->journal, control->token)) {
+                replacing = batch.ReplacesFiles();
+                if (!batch.Begin(control->journal, control->token, local_game && replacing)) {
                     control->error("journal");
                     return InstallStatus::ErrorAborted;
                 }
-                installFile.StageInstall(batch);
+                installFile.StageInstall(batch, local_game, replacing);
+                LOG_INFO(Service_AM, "[Installer2.2] title={:016X} plus={} replacing={}",
+                         title_id, local_game, replacing);
             }
             if (container.GetTitleMetadata().HasEncryptedContent(container.GetHeader())) {
-                EnsureDefaultCertificates();
+                if (!local_game) EnsureDefaultCertificates();
                 installFile.PreparePlusImport(HW::UniqueData::IsFullConsoleLinked());
             } else {
                 NCCH_Header header{};
                 if (in_file->ReadAtBytes(&header, sizeof(header), container.GetContentOffset(0)) ==
                     sizeof(header) && header.magic == FileUtil::MakeMagic('N','C','C','H') &&
                     !header.no_crypto) {
-                    EnsureDefaultCertificates();
+                    if (!local_game) EnsureDefaultCertificates();
                     installFile.PreparePlusImport(HW::UniqueData::IsFullConsoleLinked());
                 }
             }
 
             if (!in_file->Seek(0, SEEK_SET)) {
+                if (control) control->error("source_read");
                 return InstallStatus::ErrorAborted;
             }
-            // A bounded buffer and one clock check per chunk. JNI only sees visible updates.
+            // A bounded burst keeps reads and writes on the same SD card sequential.
+            // Preserve 1 MiB AM writes, including crypto boundaries and stop polling.
             constexpr std::size_t block_size = 1024 * 1024;
             const auto file_size = in_file->GetSize();
-            std::vector<u8> buffer(std::min<u64>(file_size, block_size));
-            std::size_t total_bytes_read = 0;
-            using Clock = std::chrono::steady_clock;
-            auto last = Clock::now();
-            if (!file_size || (control && !control->progress(0, file_size))) {
+            if (!file_size) {
+                if (control) control->error("source_read");
                 return InstallStatus::ErrorAborted;
             }
-            while (total_bytes_read < file_size) {
-                const auto request = std::min<u64>(buffer.size(), file_size - total_bytes_read);
-                const auto bytes_read = in_file->ReadBytes(buffer.data(), request);
-                if (!bytes_read || bytes_read > request) {
+            if (control && !control->progress(0, file_size)) return InstallStatus::ErrorAborted;
+            const bool group_io = local_game && !is_compressed && file_size >= 2 * block_size;
+            std::size_t capacity = group_io ? std::min<u64>(8, file_size / block_size) * block_size
+                                            : std::min<u64>(file_size, block_size);
+            std::unique_ptr<u8[]> buffer;
+            for (;;) {
+                buffer.reset(new (std::nothrow) u8[capacity]);
+                if (buffer) break;
+                if (capacity <= block_size) {
+                    if (control) control->error("memory");
                     return InstallStatus::ErrorAborted;
                 }
-                const auto result = installFile.Write(total_bytes_read, bytes_read, true, false,
-                                                      buffer.data());
-                if (result.Failed() || *result != bytes_read) {
-                    if (control && result.Failed() && result.Code() == ResultVerificationFailed)
-                        control->error("integrity");
-                    return InstallStatus::ErrorAborted;
+                capacity = std::max(block_size, capacity / 2 / block_size * block_size);
+            }
+            using Clock = std::chrono::steady_clock;
+            const auto transfer_start = Clock::now();
+            auto last = transfer_start;
+            Clock::duration reading{}, writing{};
+            u64 transferred = 0;
+            std::size_t groups = 0;
+            auto burst = std::min(capacity, 4 * block_size);
+            const auto poll = [&](bool force = false) {
+                if (!control) return true;
+                const auto now = Clock::now();
+                if (!force && now - last < std::chrono::milliseconds{150}) return true;
+                last = now;
+                return control->progress(transferred, file_size);
+            };
+            while (transferred < file_size) {
+                const auto target = std::min<u64>(burst, file_size - transferred);
+                const auto start = Clock::now();
+                std::size_t filled = 0;
+                while (filled < target) {
+                    const auto request = std::min<u64>(block_size, target - filled);
+                    const auto count = in_file->ReadBytes(buffer.get() + filled, request);
+                    if (!count || count > request) {
+                        if (control) control->error("source_read");
+                        return InstallStatus::ErrorAborted;
+                    }
+                    filled += count;
+                    if (!group_io) break;
+                    if (!poll()) return InstallStatus::ErrorAborted;
                 }
-                total_bytes_read += bytes_read;
-                if (update_callback) {
-                    update_callback(total_bytes_read, file_size);
-                }
-                if (control) {
-                    const auto now = Clock::now();
-                    if (total_bytes_read == file_size || now - last >= std::chrono::milliseconds{150}) {
-                        if (!control->progress(total_bytes_read, file_size)) {
-                            return InstallStatus::ErrorAborted;
+                const auto ready = Clock::now();
+                reading += ready - start;
+                ++groups;
+                for (std::size_t pos = 0; pos < filled;) {
+                    const auto count = std::min(block_size, filled - pos);
+                    const auto result = installFile.Write(transferred, count, true, false,
+                                                          buffer.get() + pos);
+                    if (result.Failed() || *result != count) {
+                        if (control) {
+                            control->error(result.Failed() && result.Code() == ResultVerificationFailed
+                                               ? installFile.VerificationFailure()
+                                               : "stage_write");
                         }
-                        last = now;
+                        return InstallStatus::ErrorAborted;
+                    }
+                    pos += count;
+                    transferred += count;
+                    if (update_callback) update_callback(transferred, file_size);
+                    if (!poll(transferred == file_size)) return InstallStatus::ErrorAborted;
+                }
+                writing += Clock::now() - ready;
+                if (group_io && filled == burst) {
+                    if (ready - start < std::chrono::milliseconds{250}) {
+                        burst = std::min(capacity, burst * 2);
+                    } else if (ready - start > std::chrono::milliseconds{500}) {
+                        burst = std::min(capacity, std::max(2 * block_size, burst / 2));
                     }
                 }
             }
+            buffer.reset();
             if (!installFile.Close()) {
+                if (control) control->error("stage_finish");
                 return InstallStatus::ErrorAborted;
             }
 
+            const auto copied = Clock::now();
             InstallStatus install_res = InstallStatus::Success;
-            bool require_game = control && (container.GetTitleMetadata().GetTitleID() >> 32) == 0x00040000;
+            if (local_game && replacing) {
+                bool stopped = false;
+                if (!installFile.CheckStagedFiles(container, [&] {
+                        stopped = !poll();
+                        return !stopped;
+                    })) {
+                    if (!stopped) {
+                        LOG_ERROR(Service_AM, "[Installer2.2] Staged file check failed for {:016X}", title_id);
+                        control->error("write_check");
+                    }
+                    return InstallStatus::ErrorAborted;
+                }
+            }
+            const auto checked = Clock::now();
+            // A replacement must still provide a usable main program before the
+            // previous game is moved. A first import uses the Plus loader policy.
+            bool require_game = replacing && (title_id >> 32) == 0x00040000;
             for (auto result : installFile.GetInstallResults()) {
                 if (result.type != CIAFile::InstallResult::Type::APP || result.result.IsError()) {
                     continue;
@@ -1969,9 +2161,33 @@ InstallStatus InstallCIA(const std::string& path,
             }
             if (require_game && install_res == InstallStatus::Success)
                 return InstallStatus::ErrorInvalid;
-            if (install_res == InstallStatus::Success && control &&
-                (!control->progress(file_size, file_size) || !batch.Commit(control->enter_commit))) {
-                return InstallStatus::ErrorAborted;
+            if (install_res == InstallStatus::Success && control) {
+                if (!poll(true)) return InstallStatus::ErrorAborted;
+                const auto syncing = Clock::now();
+                auto publishing = syncing;
+                if (!batch.Commit([&] {
+                        publishing = Clock::now();
+                        return control->enter_commit();
+                    }, [&] { return poll(); })) {
+                    if (const auto* reason = batch.CommitError()) {
+                        LOG_ERROR(Service_AM, "[Installer2.2.1] Commit failed title={:016X} step={}",
+                                  title_id, reason);
+                        control->error(reason);
+                    }
+                    return InstallStatus::ErrorAborted;
+                }
+                const auto end = Clock::now();
+                const auto ms = [](Clock::duration d) {
+                    return std::chrono::duration_cast<std::chrono::milliseconds>(d).count();
+                };
+                LOG_INFO(Service_AM,
+                         "[Installer2.3] title={:016X} replacing={} bytes={} buffer_KiB={} groups={} "
+                         "read_ms={} write_ms={} copy_ms={} readback_ms={} inspect_ms={} "
+                         "sync_ms={} publish_ms={} transfer_to_commit_ms={}",
+                         title_id, replacing, file_size, capacity / 1024, groups, ms(reading),
+                         ms(writing), ms(copied - transfer_start), ms(checked - copied),
+                         ms(syncing - checked), ms(publishing - syncing), ms(end - publishing),
+                         ms(end - transfer_start));
             }
             if (install_res == InstallStatus::Success) {
                 LOG_INFO(Service_AM, "Installed {} successfully.", path);

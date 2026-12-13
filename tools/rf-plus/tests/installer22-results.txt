@@ -1,0 +1,82 @@
+PASS local game, update, DLC, system and network routing
+PASS unchanged pre-patch manifest, staged bit flip, cancel, short read, changed title/manifest and truncation
+PASS cancellation, 5 GiB + 21 bytes, short read/write and close error
+PASS title lock, pending recovery, reset sidecars, partial failure and other titles intact
+PASS ambiguous DLC, explicit selection and identical manifests
+PASS 20001 directories, cycles, cancel, extensions, grouping, 12 GiB, ordering, versions and conflicts
+PASS stop after commit receipt, skip related updates and DLC only
+PASS no destructive action during batch, reentrant migration and lock release
+PASS simulated foreground attempts, stop cutoff, game pause, receipt deduplication, directory changes, recovery and conflicts
+main.cpp
+PASS first
+PASS plus-success
+PASS plus-conflict
+PASS plus-cancel
+PASS plus-cutoff
+PASS plus-exit-1
+PASS plus-fail-1
+PASS plus-exit-2
+PASS plus-fail-2
+PASS plus-exit-3
+PASS plus-fail-3
+PASS plus-exit-4
+PASS plus-fail-4
+PASS plus-exit-5
+PASS plus-fail-5
+PASS plus-exit-6
+PASS plus-fail-6
+PASS plus-exit-7
+PASS plus-fail-7
+PASS plus-exit-8
+PASS plus-fail-8
+PASS plus-exit-9
+PASS plus-fail-9
+PASS plus-exit-10
+PASS plus-fail-10
+PASS plus-exit-11
+PASS plus-fail-11
+PASS plus-exit-12
+PASS plus-fail-12
+PASS plus-exit-13
+PASS plus-fail-13
+PASS success
+PASS cancel
+PASS cancel-at-cutoff
+PASS sync-error
+PASS fail-1
+PASS fail-2
+PASS fail-3
+PASS fail-4
+PASS fail-5
+PASS fail-6
+PASS fail-7
+PASS fail-8
+PASS exit-1
+PASS exit-2
+PASS exit-3
+PASS exit-4
+PASS exit-5
+PASS exit-6
+PASS exit-7
+PASS exit-8
+PASS mixed-1
+PASS mixed-2
+PASS mixed-3
+PASS mixed-4
+PASS mixed-5
+PASS mixed-6
+PASS mixed-7
+PASS mixed-8
+PASS mixed-9
+PASS partial
+PASS staging
+PASS exit-after-commit
+PASS cleanup-error
+PASS rollback-error
+PASS recovery-interrupt
+PASS recovery-fail
+PASS missing-swap
+PASS missing-done
+PASS torn
+PASS orphan
+71 passed; saves and extdata unchanged 5f9e702b330fb287813ec5e24bf7df2b7e4f1598fa03e962ac1a9660bf86f1a8

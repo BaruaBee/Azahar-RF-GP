@@ -35,8 +35,31 @@ class InstallTransaction {
     std::unordered_set<std::string> targets;
     std::unordered_set<std::string> claimed;
     std::string journal;
+    std::string backup_token;
     bool active{};
     bool conflict{};
+    bool preserve{};
+    const char* commit_error{};
+
+    bool FailCommit(const char* reason) {
+        commit_error = reason;
+        return false;
+    }
+
+    // Unique per WorkManager request and item. Keep old files outside the
+    // recognized .app/.tmd/.tik names, including retired content IDs.
+    static std::string Original(const std::string& path, std::string token) {
+        std::replace(token.begin(), token.end(), ':', '-');
+        return path + ".gp-" + token + ".bak";
+    }
+
+    static bool Archive(const std::string& source, const std::string& destination) {
+        const auto from = Stat(source);
+        const auto to = Stat(destination);
+        if (from == State::Missing && to == State::File) return SyncParent(destination);
+        return from == State::File && to == State::Missing &&
+               FileUtil::Rename(source, destination) && SyncParent(destination);
+    }
 
     static bool Valid(const std::string& p) {
         if (p.empty() || p.size() > 4096 || p.front() == '!' ||
@@ -140,14 +163,15 @@ class InstallTransaction {
 
     bool Save(const std::string& token) {
         if (!ValidToken(token)) return false;
-        std::string data = token + '\n';
+        std::string data = (preserve ? "+" : "") + token + '\n';
         for (const auto& e : entries) data += e.kind + e.path + '\n';
         data += Checksum(data);
         return Publish(journal + ".stage", data);
     }
 
     static constexpr std::size_t MaxJournal = 32 * 1024 * 1024;
-    static bool Load(const std::string& path, std::vector<Entry>& out, std::string& token) {
+    static bool Load(const std::string& path, std::vector<Entry>& out, std::string& token,
+                     bool* preserve_originals = nullptr) {
         std::error_code ec;
         const auto length = std::filesystem::file_size(path, ec);
         if (ec || !length || length > MaxJournal) return false;
@@ -161,8 +185,12 @@ class InstallTransaction {
             return false;
         std::unordered_set<std::string> seen;
         token = data.substr(0, data.find('\n'));
+        const auto entries_start = token.size() + 1;
+        const bool keep = token.starts_with('+');
+        if (keep) token.erase(0, 1);
         if (!ValidToken(token)) return false;
-        for (std::size_t i = token.size() + 1; i <= last;) {
+        if (preserve_originals) *preserve_originals = keep;
+        for (std::size_t i = entries_start; i <= last;) {
             const auto end = data.find('\n', i);
             auto p = data.substr(i + 1, end - i - 1);
             if ((data[i] != 'O' && data[i] != 'N' && data[i] != 'R') ||
@@ -251,7 +279,8 @@ public:
         if (phase.empty()) return true;
         std::vector<Entry> log;
         std::string token;
-        if (!Load(base + phase, log, token) || !SyncJournal(base)) return false;
+        bool keep = false;
+        if (!Load(base + phase, log, token, &keep) || !SyncJournal(base)) return false;
         if (phase == ".done") {
             for (const auto& e : log) {
                 if (e.kind != 'R' && Stat(e.path) != State::File) return false;
@@ -263,7 +292,13 @@ public:
             const auto backup = p + ".rfbackup";
             const auto part = p + ".rfpart";
             if (it->kind == 'R') {
-                if (phase == ".done" && (!Remove(p) || !SyncParent(p))) ok = false;
+                if (phase == ".done") {
+                    if (keep) {
+                        if (!Archive(p, Original(p, token))) ok = false;
+                    } else if (!Remove(p) || !SyncParent(p)) {
+                        ok = false;
+                    }
+                }
                 continue;
             }
             if (phase == ".swap") {
@@ -278,8 +313,8 @@ public:
                     ok = false;
                     continue;
                 }
-            } else if (phase == ".done" && it->kind == 'O' && !Remove(backup)) {
-                ok = false;
+            } else if (phase == ".done" && it->kind == 'O') {
+                if (keep ? !Archive(backup, Original(p, token)) : !Remove(backup)) ok = false;
             }
             const auto staged = Stat(part);
             if (staged == State::Error || (staged == State::File && !Remove(part))) ok = false;
@@ -305,10 +340,22 @@ public:
     }
 
     bool Conflict() const { return conflict; }
+    bool ReplacesFiles() const {
+        return std::any_of(entries.begin(), entries.end(), [](const Entry& e) {
+            return e.kind != 'N';
+        });
+    }
 
-    bool Begin(const std::string& base, const std::string& token) {
-        if (entries.empty() || Pending(base)) return false;
+    bool Begin(const std::string& base, const std::string& token, bool keep = false) {
+        if (entries.empty() || Pending(base) || !ValidToken(token)) return false;
+        preserve = keep;
+        if (keep) {
+            for (const auto& e : entries) {
+                if (e.kind != 'N' && Stat(Original(e.path, token)) != State::Missing) return false;
+            }
+        }
         journal = base;
+        backup_token = token;
         active = Save(token);
         return active;
     }
@@ -319,25 +366,67 @@ public:
         return path + ".rfpart";
     }
 
-    bool Commit(const std::function<bool()>& enter_commit) {
-        if (!active) return false;
+    const char* CommitError() const { return commit_error; }
+
+    bool Commit(const std::function<bool()>& enter_commit,
+                const std::function<bool()>& keep_running = {}) {
+        commit_error = nullptr;
+        if (!active) return FailCommit("journal");
+        std::unordered_set<std::string> parents;
         for (const auto& e : entries) {
             if (e.kind == 'R') continue;
-            if (!claimed.contains(e.path) || Stat(e.path) != (e.kind == 'O' ? State::File : State::Missing) ||
-                Stat(e.path + ".rfbackup") != State::Missing ||
-                Stat(e.path + ".rfpart") != State::File) return false;
-            FileUtil::IOFile staged(e.path + ".rfpart", "rb");
-            if (!staged.IsOpen() || !staged.Sync() || !staged.Close() || !SyncParent(e.path)) return false;
+            if (keep_running && !keep_running()) return false;
+            if (!claimed.contains(e.path) || Stat(e.path + ".rfpart") != State::File)
+                return FailCommit("stage_missing");
+            if (Stat(e.path) != (e.kind == 'O' ? State::File : State::Missing) ||
+                Stat(e.path + ".rfbackup") != State::Missing)
+                return FailCommit("conflict");
+            // IOFile::Sync calls fflush first. Bionic rejects read-only streams
+            // with EBADF. Reopen the existing part for update without truncating it.
+            FileUtil::IOFile staged(e.path + ".rfpart", "r+b");
+            if (!staged.IsOpen()) return FailCommit("stage_open");
+            if (!staged.Sync()) return FailCommit("stage_sync");
+            if (!staged.Close()) return FailCommit("stage_close");
+            parents.insert(e.path.substr(0, e.path.rfind('/')));
         }
-        if (!enter_commit() || !MoveLog(journal + ".stage", journal + ".swap")) return false;
+        // No renames occur while staging. One barrier per directory is sufficient
+        // here. Keep every backup and publication barrier after the swap decision.
+        for (const auto& parent : parents) {
+            if (keep_running && !keep_running()) return false;
+            if (!FileUtil::SyncDirectory(parent)) return FailCommit("dir_sync");
+        }
+        if (!enter_commit()) return false;
+        // The last fsync may have stalled for seconds. Validate again under
+        // the publication lock, while cleanup can still discard only parts.
+        for (const auto& e : entries) {
+            if (Stat(e.path) != (e.kind == 'N' ? State::Missing : State::File) ||
+                Stat(e.path + ".rfbackup") != State::Missing ||
+                (preserve && e.kind != 'N' &&
+                 Stat(Original(e.path, backup_token)) != State::Missing))
+                return FailCommit("conflict");
+            if (e.kind != 'R' && Stat(e.path + ".rfpart") != State::File)
+                return FailCommit("stage_missing");
+        }
+        if (!MoveLog(journal + ".stage", journal + ".swap")) return FailCommit("journal");
         for (const auto& e : entries) {
             if (e.kind == 'R') continue;
             const auto& p = e.path;
-            if (e.kind == 'O' && (!FileUtil::Rename(p, p + ".rfbackup") || !SyncParent(p)))
-                return false;
-            if (!FileUtil::Rename(p + ".rfpart", p) || !SyncParent(p)) return false;
+            if (e.kind == 'O') {
+                if (!FileUtil::Rename(p, p + ".rfbackup")) return FailCommit("backup_failed");
+                if (!SyncParent(p)) return FailCommit("dir_sync");
+            }
+            if (!FileUtil::Rename(p + ".rfpart", p)) return FailCommit("publish_failed");
+            if (!SyncParent(p)) return FailCommit("dir_sync");
         }
-        if (!MoveLog(journal + ".swap", journal + ".done")) return false;
+        const auto done = journal + ".done";
+        if (std::rename((journal + ".swap").c_str(), done.c_str()) != 0)
+            return FailCommit("journal");
+        if (!SyncJournal(done)) {
+            // The decision was renamed but its durability is unknown. Leave
+            // the manifest and all originals intact for the recovery gate.
+            active = false;
+            return FailCommit("recovery");
+        }
         return true;
     }
 

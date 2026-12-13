@@ -261,8 +261,12 @@ class CiaInstallerActivity : AppCompatActivity() {
             t("可用空间低于合计大小，后续项目可能因空间不足而跳过。\n",
                 "Free space is below the total. Later items may be skipped.\n")
         } else ""
-        dialog.setMessage(warning + t("安装包合计 $needed，可用 $available。逐项检查空间。\n覆盖 $overwrite 项，其中降级 $lower 项。\n按本体、更新、DLC 顺序安装。安装期间请勿启动游戏。",
-            "Packages total $needed, available $available. Space checked per item.\nOverwrites $overwrite, including $lower downgrades.\nBase games, updates, then DLC. Keep games closed until completion."))
+        val backup = if (items.any { it.installed >= 0 && it.kind in 0..2 }) {
+            t("覆盖后旧文件将以 .gp-….bak 保留，占用额外空间。\n",
+                "Replaced files are kept as .gp-….bak and use extra storage.\n")
+        } else ""
+        dialog.setMessage(warning + backup + t("安装包合计 $needed，可用 $available。逐项检查空间。\n覆盖 $overwrite 项，其中降级 $lower 项。\n按本体、更新、DLC 顺序安装。仅安装可信文件，安装期间请勿启动游戏。",
+            "Packages total $needed, available $available. Space checked per item.\nOverwrites $overwrite, including $lower downgrades.\nBase games, updates, then DLC. Use trusted files only. Keep games closed until completion."))
             .setPositiveButton(t("开始安装", "Install")) { _, _ -> enqueue(items) }.show()
     }
 
@@ -323,7 +327,7 @@ class CiaInstallerActivity : AppCompatActivity() {
                 stopped -> t("正在安全停止…", "Stopping…")
                 job.state == WorkInfo.State.ENQUEUED && job.runAttemptCount > 0 ->
                     t("后台任务已暂停，等待重试", "Paused. Waiting to retry.")
-                stage == "verify" -> t("正在校验，可取消…", "Verifying. You can still cancel.")
+                stage == "verify" -> t("正在完成写入，可取消…", "Finishing writes. You can still cancel.")
                 stage == "paused" -> t("请先退出游戏，队列等待重试", "Close the game. Waiting to retry.")
                 current !in rows.indices -> t("等待后台任务启动…", "Waiting for worker…")
                 else -> "${current + 1}/${rows.size}  ${rows[current].name.take(32)}\n" +
@@ -378,8 +382,26 @@ class CiaInstallerActivity : AppCompatActivity() {
         "changed" -> t("内容已变化，请重新扫描", "Changed. Rescan.")
         "encrypted" -> t("加密内容无法读取", "Cannot read encrypted content")
         "ok" -> t("安装成功", "Installed")
-        "failed" -> t("写入或校验失败", "Write or verification failed")
-        "integrity" -> t("内容校验不符，已拒绝替换", "Integrity mismatch. Replacement refused.")
+        "failed" -> t("安装中断，请重新扫描后重试", "Installation interrupted. Rescan and retry.")
+        "memory" -> t("可用内存不足，请关闭其他应用后重试", "Not enough memory. Close other apps and retry.")
+        "source_read" -> t("读取 CIA 中断", "CIA read interrupted")
+        "stage_write" -> t("写入临时文件失败", "Cannot write temporary files")
+        "stage_finish" -> t("临时文件未写完整或关闭失败", "Incomplete write or close failed")
+        "stage_missing" -> t("找不到待提交的临时文件", "Staged file missing")
+        "stage_open" -> t("无法重新打开临时文件", "Cannot reopen staged file")
+        "stage_sync" -> t("临时文件同步失败", "Cannot sync staged file")
+        "stage_close" -> t("同步后关闭临时文件失败", "Cannot close synced file")
+        "dir_sync" -> t("安装目录同步失败", "Cannot sync installation directory")
+        "backup_failed" -> t("无法备份原文件", "Cannot back up original file")
+        "publish_failed" -> t("临时文件改名失败", "Cannot rename staged file")
+        "integrity" -> t("安装包校验未通过", "Package verification failed")
+        "certificate" -> t("证书校验失败", "Certificate verification failed")
+        "ticket" -> t("票据无法验证或不适用于当前设备", "Ticket verification failed")
+        "metadata_signature" -> t("标题信息签名无效", "Invalid metadata signature")
+        "content_signature" -> t("内容签名无效", "Invalid content signature")
+        "content_hash" -> t("内容与安装包清单不符", "Content does not match the manifest")
+        "write_check" -> t("暂存文件回读失败或内容变化，未替换原文件",
+            "Staged data changed or could not be read back. Original files were not replaced.")
         "conflict" -> t("发现旧临时文件或备份，请先核对", "Previous backup or temporary file. Inspect first.")
         "recovery" -> t("恢复未完成，请保留备份", "Recovery pending. Keep backups.")
         "journal" -> t("无法写入恢复记录", "Cannot save recovery information.")

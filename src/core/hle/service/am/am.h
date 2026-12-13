@@ -139,6 +139,7 @@ public:
 
 private:
     friend class CIAFile;
+    std::function<void(const u8*, std::size_t)> on_output;
     std::unique_ptr<FileUtil::IOFileBase> file;
     bool is_error = false;
     bool is_not_ncch = false;
@@ -229,9 +230,14 @@ public:
     explicit CIAFile(Core::System& system_, Service::FS::MediaType media_type,
                      bool from_cdn = false);
     ~CIAFile();
-    void StageInstall(InstallTransaction& batch) {
+    void StageInstall(InstallTransaction& batch, bool local_game, bool replacing) {
         transaction = &batch;
+        plus_game = local_game && !from_cdn;
+        read_back = plus_game && replacing;
     }
+    const char* VerificationFailure() const { return verification_failure; }
+    bool CheckStagedFiles(const FileSys::CIAContainer& expected,
+                           const std::function<bool()>& keep_running);
 
     ResultVal<std::size_t> Read(u64 offset, std::size_t length, u8* buffer) const override;
     InstallResult WriteTicket();
@@ -275,7 +281,13 @@ public:
 
     void AuthorizeDecryptionFromHLE();
     void PreparePlusImport(bool linked) {
-        AuthorizeDecryptionFromHLE();
+        // Only Android's staged local game imports use Plus policy. Guest,
+        // system and network imports retain their original verification.
+        if (plus_game) {
+            decryption_authorized = true;
+        } else {
+            AuthorizeDecryptionFromHLE();
+        }
         // Plus can install without linked console data. Keep the RF file format
         // for linked consoles and leave imports made by emulated processes alone.
         plus_local = !linked;
@@ -307,6 +319,9 @@ private:
     InstallTransaction* transaction = nullptr;
     bool is_closed = false;
     bool check_replacement = false;
+    bool plus_game = false;
+    bool read_back = false;
+    const char* verification_failure = "integrity";
     bool is_cancel = false;
     bool is_additional_content = false;
     bool verification_failed = false;
