@@ -151,11 +151,34 @@ std::vector<std::string> GetFilesName(const std::string& filepath) {
     jstring j_filepath = env->NewStringUTF(filepath.c_str());
     auto j_object =
         (jobjectArray)env->CallStaticObjectMethod(native_library, get_files_name, j_filepath);
+    env->DeleteLocalRef(j_filepath);
+    if (env->ExceptionCheck() || !j_object) {
+        env->ExceptionClear();
+        return vector;
+    }
     const jsize j_size = env->GetArrayLength(j_object);
     vector.reserve(j_size);
     for (int i = 0; i < j_size; i++) {
         auto string = (jstring)(env->GetObjectArrayElement(j_object, i));
-        vector.emplace_back(env->GetStringUTFChars(string, nullptr));
+        if (!string) {
+            if (env->ExceptionCheck()) {
+                break;
+            }
+            continue;
+        }
+        const char* chars = env->GetStringUTFChars(string, nullptr);
+        if (!chars) {
+            env->DeleteLocalRef(string);
+            break;
+        }
+        vector.emplace_back(chars);
+        env->ReleaseStringUTFChars(string, chars);
+        env->DeleteLocalRef(string);
+    }
+    env->DeleteLocalRef(j_object);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return {};
     }
     return vector;
 }
@@ -186,7 +209,12 @@ std::optional<std::string> GetUserDirectory() {
 
     std::string result = chars ? chars : "";
 
-    env->ReleaseStringUTFChars(j_user_directory, chars);
+    if (chars) {
+        env->ReleaseStringUTFChars(j_user_directory, chars);
+    } else {
+        env->ExceptionClear();
+    }
+    env->DeleteLocalRef(j_user_directory);
 
     if (result.empty()) {
         return std::nullopt;
@@ -207,7 +235,19 @@ std::string GetBuildFlavor() {
     auto env = GetEnvForThread();
     const auto jflavor =
         (jstring)(env->CallStaticObjectMethod(native_library, get_build_flavor, nullptr));
-    return env->GetStringUTFChars(jflavor, nullptr);
+    if (env->ExceptionCheck() || !jflavor) {
+        env->ExceptionClear();
+        return {};
+    }
+    const char* chars = env->GetStringUTFChars(jflavor, nullptr);
+    std::string result = chars ? chars : "";
+    if (chars) {
+        env->ReleaseStringUTFChars(jflavor, chars);
+    } else {
+        env->ExceptionClear();
+    }
+    env->DeleteLocalRef(jflavor);
+    return result;
 }
 
 bool IsPortraitMode() {
@@ -347,7 +387,15 @@ std::string TranslateFilePath(const std::string& filepath) {
 }
 
 bool CanUseRawFS() {
-    return AndroidUtils::GetBuildFlavor() != AndroidBuildFlavors::GOOGLEPLAY;
+    // The installed flavor is constant. Keep a failed JNI query out of the cache.
+    if (!native_library) {
+        return GetBuildFlavor() == AndroidBuildFlavors::VANILLA;
+    }
+    static thread_local std::string flavor;
+    if (flavor.empty()) {
+        flavor = AndroidUtils::GetBuildFlavor();
+    }
+    return !flavor.empty() && flavor != AndroidBuildFlavors::GOOGLEPLAY;
 }
 
 #define FR(FunctionName, ReturnValue, JMethodID, Caller, JMethodName, Signature)                   \

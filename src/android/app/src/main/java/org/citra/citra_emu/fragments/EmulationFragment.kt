@@ -39,7 +39,6 @@ import androidx.coordinatorlayout.widget.CoordinatorLayout
 import androidx.core.content.res.ResourcesCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.get
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.drawerlayout.widget.DrawerLayout.DrawerListener
 import androidx.fragment.app.Fragment
@@ -60,6 +59,7 @@ import kotlinx.coroutines.launch
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.EmulationNavigationDirections
 import org.citra.citra_emu.NativeLibrary
+import org.citra.citra_emu.utils.CrashLogs
 import org.citra.citra_emu.R
 import org.citra.citra_emu.activities.EmulationActivity
 import org.citra.citra_emu.databinding.DialogCheckboxBinding
@@ -175,7 +175,7 @@ class EmulationFragment :
             requireActivity().intent.getIntExtra("loadStateSlot", -1)
         }
         pendingStartupLoadNotice = initialLoadStateSlot >= 0
-        emulationState = EmulationState(launchPath, initialLoadStateSlot)
+        emulationState = EmulationState(launchPath, game.titleId, initialLoadStateSlot)
         screenAdjustmentUtil =
             ScreenAdjustmentUtil(
                 requireContext(),
@@ -667,55 +667,50 @@ class EmulationFragment :
     }
 
     private fun showStateSubmenu(isSaving: Boolean) {
-        val savestates = NativeLibrary.getSavestateInfo()
-
+        val states = NativeLibrary.getSavestateInfo() ?: run {
+            Toast.makeText(context, R.string.state_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
         val popupMenu = PopupMenu(
             requireContext(),
             binding.inGameMenu.findViewById(R.id.menu_emulation_savestates)
         )
-
-        popupMenu.menu.apply {
-            for (i in 0 until NativeLibrary.SAVESTATE_SLOT_COUNT) {
-                val slot = i
-                var enableClick = isSaving
-                val text = if (slot == NativeLibrary.QUICKSAVE_SLOT) {
-                    getString(R.string.emulation_quicksave_slot)
-                } else {
-                    getString(R.string.emulation_empty_state_slot, slot)
-                }
-
-                add(text).setEnabled(enableClick).setOnMenuItemClickListener {
-                    if (isSaving) {
-                        NativeLibrary.saveState(slot)
-                        Toast.makeText(
-                            context,
-                            getString(R.string.saving),
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    } else {
-                        loadStateAndTell(slot)
+        val bySlot = states.associateBy { it.slot }
+        val writable = 0 until NativeLibrary.SAVESTATE_SLOT_COUNT
+        val requests = writable.toMutableList()
+        if (!isSaving) {
+            // Legacy slot 11 and backups are load-only. Never use a slot as a menu index.
+            requests.addAll(bySlot.keys.filter { it !in writable })
+        }
+        for (request in requests) {
+            val state = bySlot[request]
+            val text = if (state?.unavailable == true) {
+                getString(R.string.state_slot_unavailable, state.baseSlot)
+            } else if (state != null) {
+                state.label(requireContext())
+            } else if (request == NativeLibrary.QUICKSAVE_SLOT) {
+                getString(R.string.emulation_quicksave_slot)
+            } else {
+                getString(R.string.emulation_empty_state_slot, request)
+            }
+            val enabled = if (isSaving) state == null || state.isReadable else state?.isReadable == true
+            popupMenu.menu.add(text).setEnabled(enabled)
+                .setOnMenuItemClickListener {
+                    val accepted = if (isSaving) NativeLibrary.saveState(request, state?.token ?: 1L)
+                        else NativeLibrary.loadState(request)
+                    if (accepted && !isSaving) {
+                        scheduleBundledModNoticeCheck()
                         binding.drawerLayout.close()
-                        Toast.makeText(
-                            context,
-                            getString(R.string.loading),
-                            Toast.LENGTH_SHORT
-                        ).show()
                     }
+                    val message = when {
+                        !accepted -> R.string.state_busy
+                        isSaving -> R.string.saving
+                        else -> R.string.loading
+                    }
+                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                     true
                 }
-            }
         }
-
-        savestates?.forEach {
-            var text: String
-            if (it.slot == NativeLibrary.QUICKSAVE_SLOT) {
-                text = getString(R.string.emulation_occupied_quicksave_slot, it.time)
-            } else {
-                text = getString(R.string.emulation_occupied_state_slot, it.slot, it.time)
-            }
-            popupMenu.menu.getItem(it.slot).setTitle(text).setEnabled(true)
-        }
-
         popupMenu.show()
     }
 
@@ -736,38 +731,6 @@ class EmulationFragment :
                 }
             }, delay)
         }
-    }
-
-    private fun loadStateAndTell(slot: Int) {
-        NativeLibrary.loadState(slot)
-        scheduleBundledModNoticeCheck()
-    }
-
-    private fun showLoadStateSubmenu() {
-        val savestates = NativeLibrary.getSavestateInfo()
-
-        val popupMenu = PopupMenu(
-            requireContext(),
-            binding.inGameMenu.findViewById(R.id.menu_emulation_savestates)
-        )
-
-        popupMenu.menu.apply {
-            for (i in 0 until NativeLibrary.SAVESTATE_SLOT_COUNT) {
-                val slot = i + 1
-                val text = getString(R.string.emulation_empty_state_slot, slot)
-                add(text).setEnabled(false).setOnMenuItemClickListener {
-                    loadStateAndTell(slot)
-                    true
-                }
-            }
-        }
-
-        savestates?.forEach {
-            val text = getString(R.string.emulation_occupied_state_slot, it.slot, it.time)
-            popupMenu.menu[it.slot - 1].setTitle(text).setEnabled(true)
-        }
-
-        popupMenu.show()
     }
 
     private fun displaySavestateWarning() {
@@ -1858,6 +1821,7 @@ class EmulationFragment :
 
     private class EmulationState(
         private val gamePath: String,
+        private val titleId: Long,
         private var startupLoadStateSlot: Int = -1
     ) {
         private var state: State
@@ -1984,7 +1948,10 @@ class EmulationFragment :
                         directory.lock()
                         try {
                             NativeLibrary.setStartupLoadStateSlot(slotToLoad)
-                            NativeLibrary.run(gamePath)
+                            val session = CrashLogs.begin(titleId)
+                            val fault = NativeLibrary.run(gamePath)
+                            CrashLogs.finish(session, fault)
+                            if (fault != 0) NativeLibrary.exitEmulationActivity(fault)
                         } finally {
                             directory.unlock()
                         }

@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include "common/gpu_fault.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -228,7 +229,10 @@ SliceTally& Tally() {
 } // Anonymous namespace
 #endif
 
-System::ResultStatus System::RunLoop(bool tight_loop) {
+System::ResultStatus System::RunLoop(bool tight_loop) try {
+    if (GpuFault::Failed()) [[unlikely]] {
+        return ResultStatus::ErrorCoreExceptionRaised;
+    }
     status = ResultStatus::Success;
 
     if (!IsPoweredOn()) {
@@ -258,9 +262,18 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         if (current_signal != Signal::None) {
             signal = current_signal;
             param = signal_param;
+            if (signal == Signal::Load || signal == Signal::Save) {
+                save_state_request_status = signal == Signal::Load ? SaveStateStatus::LOADING
+                                                                  : SaveStateStatus::SAVING;
+            }
             current_signal = Signal::None;
         }
     }
+    // The request stays claimed while waiting for guest I/O and during the operation.
+    const auto finish_request = [this] {
+        std::scoped_lock lock{signal_mutex};
+        save_state_request_status = SaveStateStatus::NONE;
+    };
     switch (signal) {
     case Signal::Reset: {
         if (app_loader && app_loader->DoingInitialSetup()) {
@@ -272,42 +285,11 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     }
     case Signal::Shutdown:
         return ResultStatus::ShutdownRequested;
-    case Signal::Load: {
-        if (save_state_request_status != SaveStateStatus::NONE) {
-            LOG_ERROR(Core, "A pending save state operation has not finished yet");
-            status_details = "A pending save state operation has not finished yet";
-            return ResultStatus::ErrorSavestate;
-        }
-        u64 title_id{};
-        if (app_loader) {
-            app_loader->ReadProgramId(title_id);
-        }
-        auto info = GetSaveStateInfo(title_id, movie.GetCurrentMovieID(), param);
-        if (info.slot == std::numeric_limits<u32>::max()) {
-            // Should not happen
-            status_details = "Failed to load savestate";
-            return ResultStatus::ErrorSavestate;
-        }
-        if (info.status == Core::SaveStateInfo::ValidationStatus::BuildMismatch) {
-            status_details = info.build_name;
-            return ResultStatus::ErrorSavestateBuildMismatch;
-        }
+    case Signal::Load:
+    case Signal::Save:
         save_state_slot = param;
         save_state_request_time = std::chrono::steady_clock::now();
-        save_state_request_status = SaveStateStatus::LOADING;
         break;
-    }
-    case Signal::Save: {
-        if (save_state_request_status != SaveStateStatus::NONE) {
-            LOG_ERROR(Core, "A pending save state operation has not finished yet");
-            status_details = "A pending save state operation has not finished yet";
-            return ResultStatus::ErrorSavestate;
-        }
-        save_state_slot = param;
-        save_state_request_time = std::chrono::steady_clock::now();
-        save_state_request_status = SaveStateStatus::SAVING;
-        break;
-    }
     default:
         break;
     }
@@ -315,13 +297,25 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     if (save_state_request_status == SaveStateStatus::LOADING && kernel.get() &&
         !kernel->AreAsyncOperationsPending()) {
         const u32 slot = save_state_slot;
-        save_state_request_status = SaveStateStatus::NONE;
+        SCOPE_EXIT({ finish_request(); });
         LOG_INFO(Core, "Begin load of slot {}", slot);
         try {
             System::LoadState(slot);
             LOG_INFO(Core, "Load completed");
+        } catch (const StateBuildMismatch& e) {
+            status_details = e.what();
+            return ResultStatus::ErrorSavestateBuildMismatch;
         } catch (const std::exception& e) {
-            LOG_ERROR(Core, "Error loading: {}", e.what());
+            const bool started = save_state_status == SaveStateStatus::LOADING;
+            save_state_status = SaveStateStatus::NONE;
+            LOG_ERROR(Core, "[SaveFix1] Load slot {} failed (restore_started={}): {}", slot,
+                      started, e.what());
+            if (started) {
+                // Shutdown(true) has invalidated the old guest. Never resume this session.
+                is_powered_on = false;
+                status_details = "SaveFix1:restore_failed";
+                return ResultStatus::ErrorCoreExceptionRaised;
+            }
             status_details = e.what();
             return ResultStatus::ErrorSavestate;
         }
@@ -329,11 +323,11 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         return ResultStatus::Success;
     } else if (save_state_request_status == SaveStateStatus::SAVING && kernel.get() &&
                !kernel->AreAsyncOperationsPending()) {
-        save_state_request_status = SaveStateStatus::NONE;
+        SCOPE_EXIT({ finish_request(); });
         const u32 slot = save_state_slot;
         LOG_INFO(Core, "Begin save to slot {}", slot);
         try {
-            System::SaveState(slot);
+            System::SaveState(slot, expected_save_state);
             LOG_INFO(Core, "Save completed");
         } catch (const std::exception& e) {
             LOG_ERROR(Core, "Error saving: {}", e.what());
@@ -345,7 +339,7 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     } else if (save_state_request_status != SaveStateStatus::NONE &&
                (std::chrono::steady_clock::now() - save_state_request_time) >
                    std::chrono::seconds(5)) {
-        save_state_request_status = SaveStateStatus::NONE;
+        finish_request();
         LOG_ERROR(Core, "Cannot perform save state operation due to pending async operations");
         status_details = "Cannot perform save state operation due to pending async operations";
         return ResultStatus::ErrorSavestate;
@@ -525,6 +519,14 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     }
 
     return status;
+} catch (const GpuFault::Cancelled&) {
+    return ResultStatus::ErrorCoreExceptionRaised;
+} catch (const std::system_error& err) {
+    if (std::string_view{err.code().category().name()} != "vk::Result") {
+        throw;
+    }
+    GpuFault::Driver("core loop", err.code().value(), err.what());
+    return ResultStatus::ErrorCoreExceptionRaised;
 }
 
 void System::ProcessPendingWork() {
@@ -556,11 +558,21 @@ void System::NotifyPendingWork() {
     pending_work_event.Set();
 }
 
-bool System::SendSignal(System::Signal signal, u32 param) {
+bool System::SendSignal(System::Signal signal, u32 param, u64 expected_state) {
     std::scoped_lock lock{signal_mutex};
+    if (signal == Signal::Save || signal == Signal::Load) {
+        if (!ValidStateRequest(param, signal == Signal::Save) || current_signal != Signal::None ||
+            save_state_request_status != SaveStateStatus::NONE) {
+            LOG_WARNING(Core, "[SaveFix1] Ignoring busy or invalid state request for slot {}", param);
+            return false;
+        }
+    }
     if (current_signal != signal && current_signal != Signal::None) {
         LOG_ERROR(Core, "Unable to {} as {} is ongoing", signal, current_signal);
         return false;
+    }
+    if (signal == Signal::Save) {
+        expected_save_state = expected_state;
     }
     current_signal = signal;
     signal_param = param;
@@ -571,8 +583,19 @@ System::ResultStatus System::SingleStep() {
     return RunLoop(false);
 }
 
+// KernelSystem::MemoryInit requires a layout matching the selected physical FCRAM.
+// Table index 1 is unused. Check before creating (or tearing down) the guest.
+static constexpr bool ValidMemoryLayout(Kernel::MemoryMode mode, bool new_3ds) {
+    using Mode = Kernel::MemoryMode;
+    if (new_3ds) {
+        return mode == Mode::NewProd || mode == Mode::NewDev1;
+    }
+    return mode == Mode::Prod || (mode >= Mode::Dev1 && mode <= Mode::Dev4);
+}
+
 System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::string& filepath,
                                   Frontend::EmuWindow* secondary_window) {
+    GpuFault::reason.store(GpuFault::Reason::None);
     Settings::ResetTemporaryFrameLimit();
     FileUtil::SetCurrentRomPath(filepath);
     if (early_app_loader) {
@@ -633,13 +656,22 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
             }
         }
 
-        ASSERT(memory_mode.first);
-        app_mem_mode = memory_mode.first.value();
+        if (!memory_mode.first || *memory_mode.first > Kernel::MemoryMode::NewDev1) {
+            LOG_ERROR(Core, "Loader returned a missing or out-of-range memory mode");
+            return ResultStatus::ErrorSystemMode;
+        }
+        app_mem_mode = *memory_mode.first;
     }
 
     auto n3ds_hw_caps = app_loader->LoadNew3dsHwCapabilities();
-    ASSERT(n3ds_hw_caps.first);
-    app_n3ds_hw_capabilities = n3ds_hw_caps.first.value();
+    if (n3ds_hw_caps.second != Loader::ResultStatus::Success || !n3ds_hw_caps.first) {
+        LOG_ERROR(Core, "Failed to read New 3DS capabilities ({})",
+                  static_cast<int>(n3ds_hw_caps.second));
+        return n3ds_hw_caps.second == Loader::ResultStatus::ErrorArtic
+                   ? ResultStatus::ErrorArticDisconnected
+                   : ResultStatus::ErrorSystemMode;
+    }
+    app_n3ds_hw_capabilities = *n3ds_hw_caps.first;
 
     if (!Settings::values.is_new_3ds.GetValue() && app_loader->IsN3DSExclusive()) {
         return ResultStatus::ErrorN3DSApplication;
@@ -665,6 +697,11 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
                  app_n3ds_hw_capabilities.memory_mode == Kernel::New3dsMemoryMode::NewDev1) {
             system_mem_mode = Kernel::MemoryMode::NewDev1;
         }
+    }
+
+    if (!ValidMemoryLayout(system_mem_mode, Settings::values.is_new_3ds.GetValue())) {
+        LOG_ERROR(Core, "Incompatible system memory layout {}", static_cast<u32>(system_mem_mode));
+        return ResultStatus::ErrorSystemMode;
     }
 
     u32 num_cores = 2;
@@ -709,7 +746,7 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
 
     std::shared_ptr<Kernel::Process> process;
     const Loader::ResultStatus load_result{app_loader->Load(process)};
-    if (Loader::ResultStatus::Success != load_result) {
+    if (Loader::ResultStatus::Success != load_result || !process) {
         LOG_CRITICAL(Core, "Failed to load ROM (Error {})!", load_result);
         System::Shutdown();
 
@@ -1141,6 +1178,12 @@ void System::Shutdown(bool is_deserializing) {
         custom_tex_manager.reset();
     }
     if (!is_deserializing) {
+        {
+            std::scoped_lock lock{signal_mutex};
+            current_signal = Signal::None;
+            save_state_request_status = SaveStateStatus::NONE;
+            save_state_status = SaveStateStatus::NONE;
+        }
         lle_modules.clear();
 #ifdef ENABLE_GDBSTUB
         GDBStub::Shutdown();
@@ -1323,24 +1366,44 @@ void System::DebugUnscheduleAllThreadsFromFrontend(bool unschedule) {
 template <class Archive>
 void System::serialize(Archive& ar, const unsigned int file_version) {
 
-    if (Archive::is_loading::value) {
+    u32 num_cores{};
+    Kernel::MemoryMode mem_mode{};
+    if constexpr (Archive::is_loading::value) {
+        // Keep the original guest intact until the archive prefix is known to be usable.
+        decltype(lle_modules) modules;
+        ar & num_cores;
+        if (num_cores != 2 && num_cores != 4) {
+            throw std::runtime_error("Invalid savestate CPU count");
+        }
+        ar & modules;
+        ar & mem_mode;
+        if ((mem_mode != Kernel::MemoryMode::Prod && mem_mode < Kernel::MemoryMode::Dev1) ||
+            mem_mode > Kernel::MemoryMode::NewDev1) {
+            throw std::runtime_error("Invalid savestate memory mode");
+        }
+        if (!ValidMemoryLayout(mem_mode, Settings::values.is_new_3ds.GetValue()) ||
+            num_cores != GetNumCores()) {
+            LOG_WARNING(Core, "State model mismatch: {} cores, memory layout {}", num_cores,
+                        static_cast<u32>(mem_mode));
+            throw std::runtime_error("SaveFix1:model_mismatch");
+        }
         save_state_status = SaveStateStatus::LOADING;
+        lle_modules = std::move(modules);
     } else {
         save_state_status = SaveStateStatus::SAVING;
-    }
-
-    u32 num_cores;
-    if (Archive::is_saving::value) {
         num_cores = this->GetNumCores();
-    }
-    ar & num_cores;
-
-    ar & lle_modules;
-    Kernel::MemoryMode mem_mode{};
-    if (!Archive::is_loading::value) {
         mem_mode = kernel->GetMemoryMode();
     }
-    ar & mem_mode;
+    SCOPE_EXIT({
+        if constexpr (Archive::is_saving::value) {
+            save_state_status = SaveStateStatus::NONE;
+        }
+    });
+    if constexpr (Archive::is_saving::value) {
+        ar & num_cores;
+        ar & lle_modules;
+        ar & mem_mode;
+    }
 
     using SteadyClock = std::chrono::steady_clock;
     const auto t_start = SteadyClock::now();
@@ -1348,15 +1411,18 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     SteadyClock::time_point t_init = t_start;
 
     bool reused_hw = false;
-    if (Archive::is_loading::value) {
+    if constexpr (Archive::is_loading::value) {
         // When loading, we want to make sure any lingering state gets cleared out before we begin.
         // Shutdown, but persist host hardware objects (Vulkan, Cubeb, SharedBacking) when safe...
+        LOG_INFO(Core, "[SaveFix1] Reinitializing guest with {} cores", num_cores);
         Shutdown(true);
         t_shutdown = SteadyClock::now();
         reused_hw = memory != nullptr && gpu != nullptr;
 
-        [[maybe_unused]] const System::ResultStatus result =
-            Init(*m_emu_window, m_secondary_window, mem_mode, num_cores);
+        if (Init(*m_emu_window, m_secondary_window, mem_mode, num_cores) != ResultStatus::Success ||
+            !gpu || !kernel || !memory || cpu_cores.size() != num_cores) {
+            throw std::runtime_error("Failed to initialize savestate hardware");
+        }
         t_init = SteadyClock::now();
     }
 
@@ -1380,11 +1446,6 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     // NOTE: DSP doesn't like being destroyed and recreated. So instead we do an inline
     // serialization; this means that the DSP Settings need to match for loading to work.
     auto dsp_hle = dynamic_cast<AudioCore::DspHle*>(dsp_core.get());
-    SCOPE_EXIT({
-        if (Archive::is_loading::value && dsp_hle && reused_hw) {
-            dsp_hle->FinishStateLoad();
-        }
-    });
     if (dsp_hle) {
         ar&* dsp_hle;
     } else {
@@ -1392,10 +1453,10 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     }
     const auto t_services = SteadyClock::now();
 
-    ar&* memory.get();
-    if (Archive::is_loading::value && dsp_hle && reused_hw) {
-        dsp_hle->FinishStateLoad();
+    if constexpr (Archive::is_loading::value) {
+        LOG_INFO(Core, "[SaveFix1] Restoring memory, kernel and GPU (reuse_hw={})", reused_hw);
     }
+    ar&* memory.get();
     const auto t_memory = SteadyClock::now();
     ar&* kernel.get();
     ar&* gpu.get();
@@ -1406,6 +1467,7 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     if (Archive::is_loading::value) {
         // The game's code as this boot made it (with the mod chosen now), not as the boot that
         // saved the state did
+        LOG_INFO(Core, "[SaveFix1] Rebinding guest services and shader cache");
         Loader::BootCode::Restore(*this);
 
         u32 cheats_pid;
@@ -1423,6 +1485,9 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         // Re-register gpu callback, because gsp service changed after service_manager got
         // serialized
         auto gsp = service_manager->GetService<Service::GSP::GSP_GPU>("gsp::Gpu");
+        if (!gsp) {
+            throw std::runtime_error("Savestate has no GPU service");
+        }
         gpu->SetInterruptHandler([gsp](Service::GSP::InterruptId interrupt_id, u64 wait_delay_ns) {
             gsp->SignalInterrupt(interrupt_id, wait_delay_ns);
         });
@@ -1440,7 +1505,7 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
             const auto thread = kernel->GetThreadByID(thread_id);
             if (thread) {
                 const std::shared_ptr<Kernel::Process> process = thread->owner_process.lock();
-                if (process) {
+                if (process && process->codeset) {
                     gpu->ApplyPerProgramSettings(process->codeset->program_id);
                     gpu->Renderer().Rasterizer()->SwitchDiskResources(process->codeset->program_id);
                 }
@@ -1450,6 +1515,10 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         const auto ms = [](SteadyClock::time_point a, SteadyClock::time_point b) {
             return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
         };
+        // The audio callback must not run ahead while memory and services are being replaced.
+        if (reused_hw) {
+            dsp_hle->FinishStateLoad();
+        }
         const auto t_post = SteadyClock::now();
         LOG_INFO(Core,
                  "LoadState phases (reuse_hw={}): shutdown {} ms, init {} ms, cores {} ms, "

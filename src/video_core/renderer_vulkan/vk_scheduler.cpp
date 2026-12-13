@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include "common/gpu_fault.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -368,10 +369,12 @@ void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf) {
     while (command != nullptr) {
         auto next = command->GetNext();
         command->Execute(cmdbuf);
+        first = next;
         command->~Command();
         command = next;
     }
     submit = false;
+    recorded_counts = 0;
     command_offset = 0;
     first = nullptr;
     last = nullptr;
@@ -383,13 +386,35 @@ Scheduler::Scheduler(const Instance& instance)
     AllocateWorkerCommandBuffers();
     if (use_worker_thread) {
         AcquireNewChunk();
-        worker_thread = std::jthread([this](std::stop_token token) { WorkerThread(token); });
+        worker_thread = std::jthread([this](std::stop_token token) {
+            GpuFault::Guard("command worker", [&] { WorkerThread(token); });
+            event_cv.notify_all();
+        });
     }
 }
 
-Scheduler::~Scheduler() = default;
+void Scheduler::StopWorker() {
+    if (worker_thread.joinable()) {
+        worker_thread.request_stop();
+        worker_thread.join();
+    }
+    // Release references while the renderer and its device still exist.
+    holding = false;
+    if (chunk) {
+        chunk->Discard();
+    }
+    held.clear();
+    decltype(work_queue){}.swap(work_queue);
+}
+
+Scheduler::~Scheduler() {
+    StopWorker();
+}
 
 void Scheduler::Flush(vk::Semaphore signal, vk::Semaphore wait) {
+    if (GpuFault::Failed()) [[unlikely]] {
+        return;
+    }
     // When flushing, we only send data to the worker thread; no waiting is necessary.
     SubmitExecution(signal, wait);
 }
@@ -399,6 +424,9 @@ void Scheduler::FlushLate(const vk::Semaphore* signal, const vk::Semaphore* wait
 }
 
 void Scheduler::Finish(vk::Semaphore signal, vk::Semaphore wait) {
+    if (GpuFault::Failed()) [[unlikely]] {
+        return;
+    }
     CITRA_TRACE_SCOPE("Vulkan::Finish");
     // When finishing, we need to wait for the submission to have executed on the device.
     const u64 presubmit_tick = CurrentTick();
@@ -419,7 +447,9 @@ void Scheduler::WaitWorker() {
     // Ensure the queue is drained.
     {
         std::unique_lock ql{queue_mutex};
-        event_cv.wait(ql, [this] { return work_queue.empty(); });
+        if (!GpuFault::Wait(event_cv, ql, [this] { return work_queue.empty(); })) {
+            throw GpuFault::Cancelled{};
+        }
     }
 
     // Now wait for execution to finish.
@@ -432,7 +462,9 @@ void Scheduler::Wait(u64 tick) {
         // Make sure we are not waiting for the current tick without signalling
         Flush();
     }
+    GpuFault::Check();
     master_semaphore->Wait(tick);
+    GpuFault::Check();
 }
 
 #ifdef CITRA_ENABLE_TRACE_MARKERS
@@ -461,6 +493,9 @@ std::optional<std::chrono::nanoseconds> Scheduler::TakeGpuTime(bool wanted) {
 }
 
 void Scheduler::DispatchWork() {
+    if (GpuFault::Failed()) [[unlikely]] {
+        return;
+    }
     if (!use_worker_thread || chunk->Empty()) {
         return;
     }
@@ -515,6 +550,7 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
             const bool has_submit = work->HasSubmit();
             {
                 CITRA_TRACE_SCOPE("Vulkan::ExecuteChunk");
+                GpuFault::Check();
                 work->ExecuteAll(current_cmdbuf);
             }
 
@@ -572,6 +608,7 @@ void Scheduler::SubmitExecution(vk::Semaphore signal_semaphore, vk::Semaphore wa
         // (Semaphores of a frame that got its image only now, see FlushLate)
         const vk::Semaphore wait = late_wait ? *late_wait : wait_semaphore;
         const vk::Semaphore signal = late_signal ? *late_signal : signal_semaphore;
+        GpuFault::Check();
         master_semaphore->SubmitWork(cmdbuf, wait, signal, signal_value);
     });
 

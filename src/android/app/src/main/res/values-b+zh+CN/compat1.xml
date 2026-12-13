@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="compat_title">本次游戏已结束</string>
+    <string name="compat_device_lost">Vulkan 设备连接丢失。请重启游戏。若反复出现，可尝试其他 Vulkan 驱动。</string>
+    <string name="compat_buffer_limit">图形缓冲区容量或可用内存不足。请尝试降低分辨率倍率或关闭高清纹理包。</string>
+    <string name="compat_driver_error">图形驱动返回错误。请重启游戏或尝试其他 Vulkan 驱动。</string>
+    <string name="compat_normal_log">模拟器常规日志</string>
+    <string name="compat_saved_log">异常或中断记录 · %1$tF %1$tT</string>
+</resources>

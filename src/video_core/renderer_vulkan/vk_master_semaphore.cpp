@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/gpu_fault.h"
 #include <limits>
 #include <mutex>
 #include "common/hitch_tracker.h"
@@ -10,7 +11,7 @@
 
 namespace Vulkan {
 
-constexpr u64 WAIT_TIMEOUT = std::numeric_limits<u64>::max();
+constexpr u64 WAIT_TIMEOUT = 250000000; // nanoseconds, for cancellation only
 
 MasterSemaphoreTimeline::MasterSemaphoreTimeline(const Instance& instance_) : instance{instance_} {
     const vk::StructureChain semaphore_chain = {
@@ -30,7 +31,14 @@ void MasterSemaphoreTimeline::Refresh() {
     u64 counter{};
     do {
         this_tick = gpu_tick.load(std::memory_order_acquire);
-        counter = instance.GetDevice().getSemaphoreCounterValueKHR(*semaphore);
+        if (GpuFault::Failed()) {
+            return;
+        }
+        const auto result = instance.GetDevice().getSemaphoreCounterValueKHR(*semaphore, &counter);
+        if (result != vk::Result::eSuccess) {
+            GpuFault::Driver("timeline refresh", static_cast<int>(result));
+            return;
+        }
         if (counter < this_tick) {
             return;
         }
@@ -59,10 +67,20 @@ void MasterSemaphoreTimeline::Wait(u64 tick) {
         .pValues = &tick,
     };
 
-    while (instance.GetDevice().waitSemaphoresKHR(&wait_info, WAIT_TIMEOUT) !=
-           vk::Result::eSuccess) {
+    for (;;) {
+        GpuFault::Check();
+        const auto result = instance.GetDevice().waitSemaphoresKHR(&wait_info, WAIT_TIMEOUT);
+        if (result == vk::Result::eTimeout) {
+            continue;
+        }
+        if (result != vk::Result::eSuccess) {
+            GpuFault::Driver("timeline wait", static_cast<int>(result));
+            GpuFault::Check();
+        }
+        break;
     }
     Refresh();
+    GpuFault::Check();
 }
 
 void MasterSemaphoreTimeline::SubmitWork(vk::CommandBuffer cmdbuf, vk::Semaphore wait,
@@ -102,8 +120,9 @@ void MasterSemaphoreTimeline::SubmitWork(vk::CommandBuffer cmdbuf, vk::Semaphore
 
     try {
         instance.GetGraphicsQueue().submit(submit_info);
-    } catch (vk::DeviceLostError& err) {
-        UNREACHABLE_MSG("Device lost during submit: {}", err.what());
+    } catch (const vk::SystemError& error) {
+        GpuFault::Driver("timeline submit", error.code().value(), error.what());
+        throw GpuFault::Cancelled{};
     }
 }
 
@@ -112,13 +131,19 @@ constexpr u64 FENCE_RESERVE = 8;
 MasterSemaphoreFence::MasterSemaphoreFence(const Instance& instance_) : instance{instance_} {
     const vk::Device device{instance.GetDevice()};
     for (u64 i = 0; i < FENCE_RESERVE; i++) {
-        free_queue.push_back(device.createFence({}));
+        all_fences.push_back(device.createFence({}));
+        free_queue.push_back(all_fences.back());
     }
-    wait_thread = std::jthread([this](std::stop_token token) { WaitThread(token); });
+    wait_thread = std::jthread([this](std::stop_token token) {
+        GpuFault::Guard("fence worker", [&] { WaitThread(token); });
+        free_cv.notify_all();
+    });
 }
 
 MasterSemaphoreFence::~MasterSemaphoreFence() {
-    std::ranges::for_each(free_queue,
+    wait_thread.request_stop();
+    wait_thread.join();
+    std::ranges::for_each(all_fences,
                           [this](auto fence) { instance.GetDevice().destroyFence(fence); });
 }
 
@@ -133,7 +158,9 @@ void MasterSemaphoreFence::Wait(u64 tick) {
     CITRA_TRACE_SCOPE("Vulkan::WaitGpu");
     CITRA_HITCH_SCOPE(GpuWait);
     CITRA_TRACE_COUNT(GpuWaits);
-    free_cv.wait(lk, is_free);
+    if (!GpuFault::Wait(free_cv, lk, is_free)) {
+        throw GpuFault::Cancelled{};
+    }
 }
 
 void MasterSemaphoreFence::SubmitWork(vk::CommandBuffer cmdbuf, vk::Semaphore wait,
@@ -161,8 +188,9 @@ void MasterSemaphoreFence::SubmitWork(vk::CommandBuffer cmdbuf, vk::Semaphore wa
 
     try {
         instance.GetGraphicsQueue().submit(submit_info, fence);
-    } catch (vk::DeviceLostError& err) {
-        UNREACHABLE_MSG("Device lost during submit: {}", err.what());
+    } catch (const vk::SystemError& error) {
+        GpuFault::Driver("fence submit", error.code().value(), error.what());
+        throw GpuFault::Cancelled{};
     }
 
     std::scoped_lock lock{wait_mutex};
@@ -185,9 +213,19 @@ void MasterSemaphoreFence::WaitThread(std::stop_token token) {
             wait_queue.pop();
         }
 
-        const vk::Result result = device.waitForFences(fence, true, WAIT_TIMEOUT);
-        if (result != vk::Result::eSuccess) {
-            UNREACHABLE_MSG("Fence wait failed with error {}", vk::to_string(result));
+        for (;;) {
+            if (token.stop_requested() || GpuFault::Failed()) {
+                return;
+            }
+            const auto result = device.waitForFences(1, &fence, true, WAIT_TIMEOUT);
+            if (result == vk::Result::eTimeout) {
+                continue;
+            }
+            if (result != vk::Result::eSuccess) {
+                GpuFault::Driver("fence wait", static_cast<int>(result));
+                return;
+            }
+            break;
         }
 
         device.resetFences(fence);
@@ -202,7 +240,8 @@ void MasterSemaphoreFence::WaitThread(std::stop_token token) {
 vk::Fence MasterSemaphoreFence::GetFreeFence() {
     std::scoped_lock lock{free_mutex};
     if (free_queue.empty()) {
-        return instance.GetDevice().createFence({});
+        all_fences.push_back(instance.GetDevice().createFence({}));
+        return all_fences.back();
     }
 
     const vk::Fence fence = free_queue.front();

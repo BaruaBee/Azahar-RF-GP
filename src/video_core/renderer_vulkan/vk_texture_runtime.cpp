@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include "common/gpu_fault.h"
 #include "common/hitch_tracker.h"
 #include "video_core/renderer_vulkan/vk_texture_runtime.h"
 
@@ -496,7 +497,7 @@ VideoCore::StagingData TextureRuntime::FindStaging(u32 size, bool upload) {
 }
 
 void TextureRuntime::InvalidateStaging(const VideoCore::StagingData& staging) {
-    download_buffer.Invalidate(staging.offset, staging.size);
+    download_buffer.Invalidate(staging.offset, staging.size, staging.mapped.data());
 }
 
 u64 TextureRuntime::GetResourceTick() {
@@ -2336,10 +2337,14 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
                        const VideoCore::StagingData& staging, bool wait) {
     runtime.NoteRead(*this, nullptr, "a download to the game's memory");
     SCOPE_EXIT({
-        if (wait) {
-            scheduler.Finish();
-        }
-        runtime.download_buffer.Commit(staging.size);
+        GpuFault::Guard("download", [&] {
+            if (wait) {
+                scheduler.Finish();
+            }
+            if (!GpuFault::Failed()) {
+                runtime.download_buffer.Commit(staging.size);
+            }
+        });
     });
 
     runtime.renderpass_cache.EndRendering();

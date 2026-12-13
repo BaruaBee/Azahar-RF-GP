@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#include "common/gpu_fault.h"
 #include <algorithm>
 #include <cstring>
 #include <string>
@@ -458,8 +459,14 @@ StandIn::~StandIn() {
 
 void StandIn::StoreDriverCacheWhenGrown() {
     worker.QueueWork([this] {
-        const std::vector<u8> data = instance.GetDevice().getPipelineCacheData(*driver_cache);
-        if (data.size() <= driver_cache_stored) {
+        if (GpuFault::Failed()) {
+            return;
+        }
+        std::vector<u8> data;
+        GpuFault::Guard("stand-in cache", [&] {
+            data = instance.GetDevice().getPipelineCacheData(*driver_cache);
+        });
+        if (GpuFault::Failed() || data.size() <= driver_cache_stored) {
             return;
         }
         // Written next to the file and moved into place: being killed while writing leaves the

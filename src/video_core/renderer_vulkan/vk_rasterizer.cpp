@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include "common/gpu_fault.h"
 #include <cmath>
 #include "common/alignment.h"
 #include "common/checked.h"
@@ -815,6 +816,16 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed, const VideoCore::Dra
         site_matches = false;
         return true;
     }
+    // The driver may only have supplied a fraction of the requested ring.
+    // Account for fixed attributes, indices and each noncoherent reservation.
+    const u64 indexed_bytes = is_indexed ? u64{regs.pipeline.num_vertices} * 2 : 0;
+    const u64 needed = u64{vertex_info.vs_input_size} + indexed_bytes +
+                       16 * sizeof(Common::Vec4f) + 3 * instance.NonCoherentAtomSize() + 16;
+    if (needed > stream_buffer.Capacity()) [[unlikely]] {
+        site = nullptr;
+        site_matches = false;
+        return false; // Use the existing CPU vertex path.
+    }
     SetupVertexArray();
 
     if (!SetupVertexShader() || !SetupGeometryShader()) {
@@ -1100,7 +1111,26 @@ void RasterizerVulkan::DrawTriangles(const VideoCore::DrawHints& hints) {
     pipeline_cache.UseTrivialVertexShader(pica.DrawsWide());
     pipeline_cache.UseTrivialGeometryShader();
 
-    Draw(false, false, hints);
+    const auto limit = stream_buffer.UsableBytes() / sizeof(HardwareVertex);
+    if (vertex_batch.size() > limit && limit >= 3) [[unlikely]] {
+        // Only CPU-shaded triangle lists can be split without topology or index changes.
+        auto vertices = std::move(vertex_batch);
+        const auto per_batch = limit - limit % 3;
+        LOG_INFO(Render_Vulkan, "[Compat1] Drawing {} vertices in batches of {}",
+                 vertices.size(), per_batch);
+        for (std::size_t first = 0; first < vertices.size(); first += per_batch) {
+            const auto count = std::min<std::size_t>(per_batch, vertices.size() - first);
+            vertex_batch.assign(vertices.begin() + first, vertices.begin() + first + count);
+            Draw(false, false, hints);
+            if (first + count < vertices.size()) {
+                scheduler.Finish();
+                GpuFault::Check();
+            }
+        }
+        vertex_batch.clear();
+    } else {
+        Draw(false, false, hints);
+    }
     stand_in_cpu_draw = false;
     waiting_cpu_batch = false;
 }

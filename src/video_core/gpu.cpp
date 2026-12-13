@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include "common/gpu_fault.h"
 #include "common/rf_render_compat.h"
 #include <algorithm>
 #include <bit>
@@ -473,60 +474,70 @@ void GPU::DecoderLoop() {
         lock.unlock();
         const auto start = std::chrono::steady_clock::now();
         const bool is_command = !next.is_swap && !next.is_present;
-        if (next.is_present) {
-            const u64 lag = static_cast<u64>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(start - next.queued_at)
-                    .count());
-            impl->compose_lag_ns.fetch_add(lag, std::memory_order_relaxed);
-            impl->compose_lags.fetch_add(1, std::memory_order_relaxed);
-            if (lag > impl->compose_lag_max_ns.load(std::memory_order_relaxed)) {
-                impl->compose_lag_max_ns.store(lag, std::memory_order_relaxed);
-            }
-            // The image of a VBlank, of what was handed over before it
-            frame_liveness->NoteDisplay();
-            CITRA_TRACE_SCOPE("VBlank::SwapBuffers");
-            CITRA_HITCH_SCOPE(Compose);
-            impl->memory.SetGpuReader(true);
-            impl->renderer->ComposeFrame(next.present_vblank);
-        } else if (next.is_swap) {
-            SetBufferSwap(next.swap_screen, next.swap_info);
-        } else {
-            if (!next.list_copy.empty()) {
-                impl->pica.UseCommandListCopy(next.list_copy.data());
-                impl->pica.UseCalledLists(next.has_called_lists ? &next.called_lists : nullptr,
-                                          next.called_bytes.data());
-            }
-            impl->memory.SetGpuReader(next.command.id != Service::GSP::CommandId::SubmitCmdList);
-            if (!next.snapshot_pages.empty()) {
-                impl->memory.UseGpuSnapshot(next.snapshot_pages, next.snapshot_bytes.data());
-            }
-            if ((Common::TraceMarkers::Experiments3() & Common::TraceMarkers::SlowTransfers) != 0 &&
-                (next.command.id == Service::GSP::CommandId::DisplayTransfer ||
-                 next.command.id == Service::GSP::CommandId::TextureCopy ||
-                 next.command.id == Service::GSP::CommandId::MemoryFill)) [[unlikely]] {
-                std::this_thread::sleep_for(std::chrono::milliseconds{3});
-            }
-            const Result exec_result = Execute(next.command);
-            if (exec_result.IsError()) [[unlikely]] {
-                const u32 count = impl->decoder_errors.fetch_add(1, std::memory_order_relaxed);
-                if (count < 8) {
-                    LOG_ERROR(HW_GPU,
-                              "Queued GPU command id={} returned error {:08X} on decoder thread",
-                              static_cast<u32>(next.command.id.Value()), exec_result.raw);
+        if (!GpuFault::Failed()) [[likely]] {
+            GpuFault::Guard("GPU decoder", [&] {
+                if (next.is_present) {
+                    const u64 lag = static_cast<u64>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(start - next.queued_at)
+                            .count());
+                    impl->compose_lag_ns.fetch_add(lag, std::memory_order_relaxed);
+                    impl->compose_lags.fetch_add(1, std::memory_order_relaxed);
+                    if (lag > impl->compose_lag_max_ns.load(std::memory_order_relaxed)) {
+                        impl->compose_lag_max_ns.store(lag, std::memory_order_relaxed);
+                    }
+                    // The image of a VBlank, of what was handed over before it
+                    frame_liveness->NoteDisplay();
+                    CITRA_TRACE_SCOPE("VBlank::SwapBuffers");
+                    CITRA_HITCH_SCOPE(Compose);
+                    impl->memory.SetGpuReader(true);
+                    impl->renderer->ComposeFrame(next.present_vblank);
+                } else if (next.is_swap) {
+                    SetBufferSwap(next.swap_screen, next.swap_info);
+                } else {
+                    if (!next.list_copy.empty()) {
+                        impl->pica.UseCommandListCopy(next.list_copy.data());
+                        impl->pica.UseCalledLists(next.has_called_lists ? &next.called_lists : nullptr,
+                                                  next.called_bytes.data());
+                    }
+                    impl->memory.SetGpuReader(next.command.id != Service::GSP::CommandId::SubmitCmdList);
+                    if (!next.snapshot_pages.empty()) {
+                        impl->memory.UseGpuSnapshot(next.snapshot_pages, next.snapshot_bytes.data());
+                    }
+                    if ((Common::TraceMarkers::Experiments3() & Common::TraceMarkers::SlowTransfers) != 0 &&
+                        (next.command.id == Service::GSP::CommandId::DisplayTransfer ||
+                         next.command.id == Service::GSP::CommandId::TextureCopy ||
+                         next.command.id == Service::GSP::CommandId::MemoryFill)) [[unlikely]] {
+                        std::this_thread::sleep_for(std::chrono::milliseconds{3});
+                    }
+                    const Result exec_result = Execute(next.command);
+                    if (exec_result.IsError()) [[unlikely]] {
+                        const u32 count = impl->decoder_errors.fetch_add(1, std::memory_order_relaxed);
+                        if (count < 8) {
+                            LOG_ERROR(HW_GPU,
+                                      "Queued GPU command id={} returned error {:08X} on decoder thread",
+                                      static_cast<u32>(next.command.id.Value()), exec_result.raw);
+                        }
+                        CHECKED(false, "GPU::DecoderLoop queued command id={} returned error {:08X}",
+                                static_cast<u32>(next.command.id.Value()), exec_result.raw);
+                    }
+                    impl->pica.UseCommandListCopy(nullptr);
+                    impl->pica.UseCalledLists(nullptr, nullptr);
+                    impl->memory.DropGpuSnapshot();
+                    if (impl->early_completion &&
+                        next.command.id == Service::GSP::CommandId::SubmitCmdList) {
+                        // The host GPU can start on this list's drawing now, while the rest of the
+                        // frame is decoded: kept until the image is composed, the whole frame's
+                        // drawing would only begin then, and the image be ready that much later
+                        impl->rasterizer->SubmitPendingWork();
+                    }
                 }
-                CHECKED(false, "GPU::DecoderLoop queued command id={} returned error {:08X}",
-                        static_cast<u32>(next.command.id.Value()), exec_result.raw);
-            }
+            });
+        }
+        if (GpuFault::Failed()) [[unlikely]] {
             impl->pica.UseCommandListCopy(nullptr);
             impl->pica.UseCalledLists(nullptr, nullptr);
             impl->memory.DropGpuSnapshot();
-            if (impl->early_completion &&
-                next.command.id == Service::GSP::CommandId::SubmitCmdList) {
-                // The host GPU can start on this list's drawing now, while the rest of the
-                // frame is decoded: kept until the image is composed, the whole frame's
-                // drawing would only begin then, and the image be ready that much later
-                impl->rasterizer->SubmitPendingWork();
-            }
+            impl->working_raised.clear();
         }
         if (is_command) {
             impl->decoder_nanoseconds.fetch_add(

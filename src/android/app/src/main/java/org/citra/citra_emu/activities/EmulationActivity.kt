@@ -184,7 +184,9 @@ class EmulationActivity : AppCompatActivity() {
             val requestedSlot = intent.getIntExtra("loadStateSlot", -1)
             if (requestedSlot >= 0) {
                 Log.info("[EmulationActivity] Loading save state slot $requestedSlot on running game")
-                NativeLibrary.loadState(requestedSlot)
+                if (!NativeLibrary.loadState(requestedSlot)) {
+                    Toast.makeText(this, R.string.state_busy, Toast.LENGTH_SHORT).show()
+                }
                 return
             }
             Log.info("[EmulationActivity] Ignoring relaunch of the running game")

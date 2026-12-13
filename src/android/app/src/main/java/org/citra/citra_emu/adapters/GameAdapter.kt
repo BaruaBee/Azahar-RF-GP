@@ -559,7 +559,7 @@ class GameAdapter(
 
         val loadStateButton = bottomSheetView.findViewById<MaterialButton>(R.id.load_state)
         val savestates = if (game.titleId != 0L) {
-            NativeLibrary.getSavestateInfoForTitle(game.titleId)?.sortedBy { it.slot }
+            NativeLibrary.getSavestateInfoForTitle(game.titleId)?.filter { it.isReadable }?.sortedBy { it.slot }
         } else {
             null
         }
@@ -570,17 +570,7 @@ class GameAdapter(
             }
         } else {
             loadStateButton.setOnClickListener {
-                val labels = savestates.map { info ->
-                    if (info.slot == NativeLibrary.QUICKSAVE_SLOT) {
-                        context.getString(R.string.emulation_occupied_quicksave_slot, info.time)
-                    } else {
-                        context.getString(
-                            R.string.emulation_occupied_state_slot,
-                            info.slot,
-                            info.time
-                        )
-                    }
-                }.toTypedArray()
+                val labels = savestates.map { it.label(context) }.toTypedArray()
 
                 MaterialAlertDialogBuilder(context)
                     .setTitle(R.string.emulation_load_state)

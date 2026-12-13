@@ -92,6 +92,7 @@ private:
 
 private:
     const Instance& instance;
+    std::deque<vk::Fence> all_fences;
     std::deque<vk::Fence> free_queue;
     std::queue<Waitable> wait_queue;
     std::mutex free_mutex;

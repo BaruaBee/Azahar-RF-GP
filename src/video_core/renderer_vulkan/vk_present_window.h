@@ -78,6 +78,8 @@ public:
 
     /// Waits for all queued frames to finish presenting.
     void WaitPresent();
+    void PrepareShutdown();
+    void StopPresentation();
 
     /// The display's refresh period (zero where not known) and the presented images' spacing
     std::chrono::nanoseconds RefreshPeriod() const {
@@ -280,7 +282,7 @@ private:
         vk::RenderPass renderpass_uncleared{};
         bool valid{};
     } image_shape{};
-    bool closing{};
+    std::atomic_bool closing{};
     /// For the log: frames that got their image late, and for how long the render thread waited
     std::atomic<u32> late_count{};
     std::atomic<u64> late_wait_ns{};

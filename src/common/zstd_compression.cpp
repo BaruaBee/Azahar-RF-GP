@@ -63,6 +63,26 @@ std::vector<u8> CompressDataZSTDDefault(std::span<const u8> source) {
     return CompressDataZSTD(source, ZSTD_CLEVEL_DEFAULT);
 }
 
+CompressedState CompressState(std::span<const u8> source) {
+    const auto capacity = ZSTD_compressBound(source.size());
+    if (!capacity || ZSTD_isError(capacity)) {
+        throw std::runtime_error("Invalid savestate compression bound");
+    }
+    // Keep the old single-frame format and checksum. Skip touching unused output pages.
+    auto output = std::make_unique_for_overwrite<u8[]>(capacity);
+    std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> ctx{ZSTD_createCCtx(), ZSTD_freeCCtx};
+    if (!ctx || ZSTD_isError(ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_compressionLevel,
+                                                    ZSTD_CLEVEL_DEFAULT)) ||
+        ZSTD_isError(ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_checksumFlag, 1))) {
+        throw std::runtime_error("Cannot initialize savestate compression");
+    }
+    const auto written = ZSTD_compress2(ctx.get(), output.get(), capacity, source.data(), source.size());
+    if (ZSTD_isError(written)) {
+        throw std::runtime_error(ZSTD_getErrorName(written));
+    }
+    return {std::move(output), written};
+}
+
 std::size_t GetDecompressedSize(std::span<const u8> compressed) {
     return ZSTD_getFrameContentSize(compressed.data(), compressed.size());
 }
@@ -110,6 +130,7 @@ struct ZstdIStreamBuf::Impl {
     bool eof_in{false};
     bool frame_started{false};
     bool frame_complete{false};
+    bool single_frame{false};
 
     explicit Impl(std::span<const u8> compressed)
         : dstream{ZSTD_createDStream()}, out_buf(OUT_BUF_SIZE),
@@ -173,6 +194,9 @@ struct ZstdIStreamBuf::Impl {
                 }
             }
             if (in.pos < in.size) {
+                if (single_frame && frame_complete) {
+                    throw std::runtime_error("Unexpected data after savestate frame");
+                }
                 frame_started = true;
                 frame_complete = false;
             }
@@ -205,6 +229,10 @@ ZstdIStreamBuf::ZstdIStreamBuf(std::function<std::size_t(u8*, std::size_t)> read
 }
 
 ZstdIStreamBuf::~ZstdIStreamBuf() = default;
+
+void ZstdIStreamBuf::RequireSingleFrame() {
+    impl->single_frame = true;
+}
 
 std::streambuf::int_type ZstdIStreamBuf::underflow() {
     if (gptr() < egptr()) {

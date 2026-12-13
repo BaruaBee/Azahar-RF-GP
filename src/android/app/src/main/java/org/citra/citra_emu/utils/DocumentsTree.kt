@@ -203,7 +203,7 @@ class DocumentsTree {
                 context.contentResolver,
                 node.uri!!,
                 filename
-            )
+            ) ?: return false
             node.rename(filename, newUri)
             return true
         } catch (e: Exception) {

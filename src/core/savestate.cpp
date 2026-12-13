@@ -2,23 +2,32 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <limits>
 #include <sstream>
 #include <string_view>
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO_VFS)
+#include <cerrno>
+#include <sys/stat.h>
+#include "common/android_utils.h"
+#endif
+#include <utility>
 #include <cryptopp/hex.h>
 #include <fmt/ranges.h>
 #include "common/archives.h"
 #include "common/file_util.h"
 #include "common/logging/log.h"
 #include "common/scm_rev.h"
+#include "common/settings.h"
 #include "common/swap.h"
 #include "common/zstd_compression.h"
 #include "core/core.h"
 #include "core/loader/loader.h"
 #include "core/movie.h"
 #include "core/savestate.h"
+#include "core/savestate_io.h"
 #include "network/network.h"
 
 namespace Core {
@@ -41,15 +50,16 @@ static_assert(sizeof(CSTHeader) == 256, "CSTHeader should be 256 bytes");
 
 constexpr std::array<u8, 4> header_magic_bytes{{'C', 'S', 'T', 0x1B}};
 
-static std::string GetSaveStatePath(u64 program_id, u64 movie_id, u32 slot) {
-    if (movie_id) {
-        return fmt::format("{}{:016X}.movie{:016X}.{:02d}.cst",
-                           FileUtil::GetUserPath(FileUtil::UserPath::StatesDir), program_id,
-                           movie_id, slot);
-    } else {
-        return fmt::format("{}{:016X}.{:02d}.cst",
-                           FileUtil::GetUserPath(FileUtil::UserPath::StatesDir), program_id, slot);
-    }
+static std::string StatePrefix(u64 program_id, u64 movie_id) {
+    return movie_id ? fmt::format("{:016X}.movie{:016X}.", program_id, movie_id)
+                    : fmt::format("{:016X}.", program_id);
+}
+
+static std::string GetSaveStatePath(u64 program_id, u64 movie_id, u32 request) {
+    const auto kind = request & ~0xffu;
+    const char* suffix = kind == StateBackup ? ".gp-bak" : kind == StatePrevious ? ".gp-prev" : "";
+    return fmt::format("{}{}{:02d}.cst{}", FileUtil::GetUserPath(FileUtil::UserPath::StatesDir),
+                       StatePrefix(program_id, movie_id), request & 0xffu, suffix);
 }
 
 static bool ValidateSaveState(const CSTHeader& header, SaveStateInfo& info, u64 program_id,
@@ -66,10 +76,11 @@ static bool ValidateSaveState(const CSTHeader& header, SaveStateInfo& info, u64 
         return false;
     }
     const std::string revision = fmt::format("{:02x}", fmt::join(header.revision, ""));
-    const std::string build_name =
-        header.zero == 0 ? reinterpret_cast<const char*>(header.build_name.data()) : "";
-    const std::string build_version =
-        header.zero_2 == 0 ? reinterpret_cast<const char*>(header.build_version.data()) : "";
+    const auto field = [](const auto& bytes) {
+        return std::string(bytes.begin(), std::find(bytes.begin(), bytes.end(), u8{}));
+    };
+    const auto build_name = header.zero == 0 ? field(header.build_name) : std::string{};
+    const auto build_version = header.zero_2 == 0 ? field(header.build_version) : std::string{};
 
     if (revision == Common::g_scm_rev) {
         info.status = SaveStateInfo::ValidationStatus::OK;
@@ -88,71 +99,116 @@ static bool ValidateSaveState(const CSTHeader& header, SaveStateInfo& info, u64 
     return true;
 }
 
-std::vector<SaveStateInfo> ListSaveStates(u64 program_id, u64 movie_id) {
+// The menu reserves 1 for an empty slot. Zero is used only by direct requests
+// (e.g. quicksave) which take their own snapshot before serialization.
+constexpr u64 EmptySlot = 1;
+
+enum class Presence { Missing, Present, Unknown };
+
+class StateDirectory {
+public:
+    Presence Probe(const std::string& path) const {
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO_VFS)
+        if (raw) {
+            if (dir.empty()) {
+                return Presence::Unknown;
+            }
+            const auto name = dir + "/" + std::string(FileUtil::GetFilename(path));
+            struct stat st{};
+            if (stat(name.c_str(), &st) != 0) {
+                return errno == ENOENT ? Presence::Missing : Presence::Unknown;
+            }
+            return S_ISREG(st.st_mode) ? Presence::Present : Presence::Unknown;
+        }
+#endif
+        return FileUtil::Exists(path) ? Presence::Present : Presence::Missing;
+    }
+
+private:
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO_VFS)
+    // Resolve the Android user directory once, independent of the number of other titles.
+    const bool raw = AndroidUtils::CanUseRawFS();
+    const std::string dir = raw ? AndroidUtils::TranslateFilePath(
+                                      FileUtil::GetUserPath(FileUtil::UserPath::StatesDir))
+                                : std::string{};
+#endif
+};
+
+// Compare the on-disk header, size and trailing bytes (checksum on current saves).
+// This is a change detector, not a substitute for full validation at load time.
+static SaveStateInfo InspectSlot(const StateDirectory& directory, u64 program_id, u64 movie_id,
+                                 u32 request) {
+    SaveStateInfo info{};
+    info.slot = request;
+    const auto path = GetSaveStatePath(program_id, movie_id, request);
+    const auto presence = directory.Probe(path);
+    if (presence == Presence::Missing) {
+        info.token = EmptySlot;
+        return info;
+    }
+    info.unavailable = true;
+    if (presence == Presence::Unknown) {
+        return info;
+    }
+    FileUtil::IOFile file(path, "rb");
+    CSTHeader header{};
+    std::array<u8, 4> prefix{}, tail{};
+    const auto size = file.GetSize();
+    if (!file || size <= sizeof(header) + prefix.size() ||
+        file.ReadBytes(&header, sizeof(header)) != sizeof(header) ||
+        !ValidateSaveState(header, info, program_id, movie_id) ||
+        file.ReadBytes(prefix.data(), prefix.size()) != prefix.size() ||
+        prefix != std::array<u8, 4>{0x28, 0xb5, 0x2f, 0xfd} ||
+        !file.Seek(size - tail.size(), SEEK_SET) ||
+        file.ReadBytes(tail.data(), tail.size()) != tail.size() || !file.Close()) {
+        return info;
+    }
+    u64 token = size;
+    const auto mix = [&](u8 b) { token = (token ^ b) * 1099511628211ULL; };
+    for (const auto b : std::span<const u8>{reinterpret_cast<const u8*>(&header), sizeof(header)}) {
+        mix(b);
+    }
+    for (const auto b : tail) {
+        mix(b);
+    }
+    info.token = (token & 0x7fffffffffffffffULL) | 2;
+    info.unavailable = false;
+    return info;
+}
+
+static u64 CheckSaveTarget(u64 program_id, u64 movie_id, u32 slot, u64 expected) {
+    const auto current = InspectSlot(StateDirectory{}, program_id, movie_id, slot);
+    if (current.unavailable || current.status == SaveStateInfo::ValidationStatus::BuildMismatch ||
+        (expected && expected != current.token)) {
+        throw std::runtime_error("SaveFix1:slot_changed");
+    }
+    return current.token;
+}
+
+std::vector<SaveStateInfo> ListSaveStates(u64 program_id, u64 movie_id, bool include_recovery) {
     std::vector<SaveStateInfo> result;
-    result.reserve(SaveStateSlotCount);
-    for (u32 slot = 0; slot <= SaveStateSlotCount; ++slot) {
-        const auto path = GetSaveStatePath(program_id, movie_id, slot);
-        if (!FileUtil::Exists(path)) {
+    std::scoped_lock lock{StateIO::slot_mutex};
+    const StateDirectory directory;
+    for (const u32 kind : {0u, StateBackup, StatePrevious}) {
+        if (kind && !include_recovery) {
             continue;
         }
-
-        SaveStateInfo info;
-        info.slot = slot;
-
-        FileUtil::IOFile file(path, "rb");
-        if (!file) {
-            LOG_ERROR(Core, "Could not open file {}", path);
-            continue;
+        const auto count = SaveStateSlotCount + (include_recovery ? 1u : 0u);
+        for (u32 slot = 0; slot < count; ++slot) {
+            auto info = InspectSlot(directory, program_id, movie_id, slot | kind);
+            if (info.token == EmptySlot || (info.unavailable && (!include_recovery || kind))) {
+                continue;
+            }
+            result.emplace_back(std::move(info));
         }
-        CSTHeader header;
-        if (file.GetSize() < sizeof(header)) {
-            LOG_ERROR(Core, "File too small {}", path);
-            continue;
-        }
-        if (file.ReadBytes(&header, sizeof(header)) != sizeof(header)) {
-            LOG_ERROR(Core, "Could not read from file {}", path);
-            continue;
-        }
-        if (!ValidateSaveState(header, info, program_id, movie_id)) {
-            continue;
-        }
-
-        result.emplace_back(std::move(info));
     }
     return result;
 }
 
-SaveStateInfo GetSaveStateInfo(u64 program_id, u64 movie_id, u32 slot) {
-    SaveStateInfo info{};
-    info.slot = std::numeric_limits<u32>::max();
-
-    const auto path = GetSaveStatePath(program_id, movie_id, slot);
-    if (!FileUtil::Exists(path)) {
-        return info;
+void System::SaveState(u32 slot, u64 expected_state) const {
+    if (!ValidStateRequest(slot, true)) {
+        throw std::runtime_error("Invalid or read-only savestate slot");
     }
-
-    FileUtil::IOFile file(path, "rb");
-    if (!file) {
-        LOG_ERROR(Core, "Could not open file {}", path);
-        return info;
-    }
-    CSTHeader header;
-    if (file.GetSize() < sizeof(header)) {
-        LOG_ERROR(Core, "File too small {}", path);
-        return info;
-    }
-    if (file.ReadBytes(&header, sizeof(header)) != sizeof(header)) {
-        LOG_ERROR(Core, "Could not read from file {}", path);
-        return info;
-    }
-    if (ValidateSaveState(header, info, program_id, movie_id)) {
-        info.slot = slot;
-    }
-    return info;
-}
-
-void System::SaveState(u32 slot) const {
     if (app_loader) {
         if (!app_loader->SupportsSaveStates()) {
             throw std::runtime_error("Savestates are not supported by the current application "
@@ -160,31 +216,29 @@ void System::SaveState(u32 slot) const {
         }
     }
 
-    std::ostringstream sstream{std::ios_base::binary};
-    // Serialize
-    oarchive oa{sstream};
-    oa&* this;
-
-    const std::string& str{sstream.str()};
-    const auto data = std::span<const u8>{reinterpret_cast<const u8*>(str.data()), str.size()};
-    auto buffer = Common::Compression::CompressDataZSTDDefault(data);
-    if (buffer.empty()) {
-        throw std::runtime_error("Could not compress save state");
-    }
-
     const u64 movie_id = movie.GetCurrentMovieID();
     const auto path = GetSaveStatePath(title_id, movie_id, slot);
     if (!FileUtil::CreateFullPath(path)) {
         throw std::runtime_error("Could not create path " + path);
     }
+    const auto snapshot = CheckSaveTarget(title_id, movie_id, slot, expected_state);
 
-    const bool use_atomic_tmp = FileUtil::CanAtomicRename();
-    const std::string write_path = use_atomic_tmp ? (path + ".azahar_tmp") : path;
-
-    FileUtil::IOFile file(write_path, "wb");
-    if (!file.IsOpen()) {
-        throw std::runtime_error("Could not open file " + write_path);
-    }
+    // Release the serialized guest before readback verification. Avoid a second full
+    // uncompressed copy of guest memory while compressing.
+    const auto buffer = [this] {
+        std::ostringstream sstream{std::ios_base::binary};
+        {
+            oarchive oa{sstream};
+            oa&* this;
+        }
+        if (!sstream.good()) {
+            throw std::runtime_error("Incomplete savestate serialization");
+        }
+        const auto str = sstream.view();
+        StateIO::CheckStateSize(str.size());
+        return Common::Compression::CompressState(
+            std::span<const u8>{reinterpret_cast<const u8*>(str.data()), str.size()});
+    }();
 
     CSTHeader header{};
     header.filetype = header_magic_bytes;
@@ -206,28 +260,16 @@ void System::SaveState(u32 slot) const {
     std::memcpy(header.build_version.data(), build_version.c_str(),
                 std::min(build_version.length(), sizeof(header.build_version) - 1));
 
-    const bool wrote_ok =
-        file.WriteBytes(&header, sizeof(header)) == sizeof(header) &&
-        file.WriteBytes(buffer.data(), buffer.size()) == buffer.size() && file.IsGood() &&
-        file.Sync() && file.Close();
-    if (!wrote_ok) {
-        file.Close();
-        if (use_atomic_tmp) {
-            FileUtil::Delete(write_path);
-        }
-        throw std::runtime_error("Could not write to file " + path);
-    }
-
-    if (use_atomic_tmp) {
-        if (!FileUtil::Rename(write_path, path)) {
-            FileUtil::Delete(write_path);
-            throw std::runtime_error("Could not atomically commit save state " + path);
-        }
-        FileUtil::SyncDirectory(std::string(FileUtil::GetParentPath(path)));
-    }
+    StateIO::Commit(path, {reinterpret_cast<const u8*>(&header), sizeof(header)},
+                    {buffer.data.get(), buffer.size}, [&] {
+                        return CheckSaveTarget(title_id, movie_id, slot, snapshot) != EmptySlot;
+                    });
 }
 
 void System::LoadState(u32 slot) {
+    if (!ValidStateRequest(slot, false)) {
+        throw std::runtime_error("Invalid savestate slot");
+    }
     if (app_loader) {
         if (!app_loader->SupportsSaveStates()) {
             throw std::runtime_error("Savestates are not supported by the current application "
@@ -242,7 +284,9 @@ void System::LoadState(u32 slot) {
     const auto t0 = std::chrono::steady_clock::now();
     const u64 movie_id = movie.GetCurrentMovieID();
     const auto path = GetSaveStatePath(title_id, movie_id, slot);
-
+    if (Settings::values.audio_emulation.GetValue() != Settings::AudioEmulation::HLE) {
+        throw std::runtime_error("Savestates require HLE audio");
+    }
     FileUtil::IOFile file(path, "rb");
     if (!file) {
         throw std::runtime_error("Could not open file at " + path);
@@ -257,36 +301,30 @@ void System::LoadState(u32 slot) {
     // validate header
     SaveStateInfo info;
     info.slot = slot;
-    if (!ValidateSaveState(header, info, title_id, movie_id) ||
-        info.status == SaveStateInfo::ValidationStatus::BuildMismatch) {
+    if (!ValidateSaveState(header, info, title_id, movie_id)) {
         throw std::runtime_error("Invalid savestate");
     }
-
-    // Verify compressed payload starts with a valid ZSTD frame magic before tearing down System.
-    constexpr std::array<u8, 4> zstd_magic{0x28, 0xB5, 0x2F, 0xFD};
-    std::array<u8, 4> payload_magic{};
-    if (file.ReadBytes(payload_magic.data(), payload_magic.size()) != payload_magic.size() ||
-        payload_magic != zstd_magic || !file.Seek(static_cast<s64>(sizeof(header)), SEEK_SET)) {
-        throw std::runtime_error("Corrupted or truncated savestate payload");
+    if (info.status == SaveStateInfo::ValidationStatus::BuildMismatch) {
+        throw StateBuildMismatch(info.build_name);
     }
 
+    const auto cached = StateIO::Preflight(file, sizeof(header));
+    LOG_INFO(Core, "[SaveFix1] Slot {} verified, beginning restore", slot);
     const auto t_header = std::chrono::steady_clock::now();
-    Common::Compression::ZstdIStreamBuf zstd_buf{
-        [&file](u8* dst, std::size_t len) -> std::size_t {
-            const std::size_t n = file.ReadBytes(dst, len);
-            if (!file.IsGood()) {
-                return std::numeric_limits<std::size_t>::max();
-            }
-            return n;
-        }};
+    auto zstd_buf = StateIO::OpenPayload(file, cached);
+    zstd_buf.RequireSingleFrame();
     std::istream sstream{&zstd_buf};
     sstream.exceptions(std::ios_base::badbit);
 
     // Deserialize directly from streaming ZSTD decompression (zero full-state RAM copies)
     iarchive ia{sstream};
     ia&* this;
-    // Drain end-of-frame trailer so ZSTD always verifies the content checksum and frame completion.
-    zstd_buf.sgetc();
+    // Even a late I/O error on this second pass must not resume a partial guest.
+    save_state_status = SaveStateStatus::LOADING;
+    if (zstd_buf.sgetc() != std::char_traits<char>::eof()) {
+        throw std::runtime_error("Unexpected trailing savestate data");
+    }
+    save_state_status = SaveStateStatus::NONE;
 
     const auto t_done = std::chrono::steady_clock::now();
     const auto total_ms =

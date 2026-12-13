@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include "common/gpu_fault.h"
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -76,11 +77,16 @@ Swapchain::~Swapchain() {
 void Swapchain::Create(u32 width_, u32 height_, vk::SurfaceKHR surface_, bool low_refresh_rate_) {
     width = width_;
     height = height_;
+    Destroy();
+    if (surface && surface != surface_) {
+        instance.GetInstance().destroySurfaceKHR(surface);
+    }
     surface = surface_;
     low_refresh_rate = low_refresh_rate_;
     needs_recreation = false;
-
-    Destroy();
+    reuse_surface = false;
+    // A recreated swapchain may have fewer images and semaphores.
+    frame_index = image_index = 0;
 
     SetPresentMode();
     if (needs_recreation) {
@@ -146,7 +152,7 @@ void Swapchain::Create(u32 width_, u32 height_, vk::SurfaceKHR surface_, bool lo
              image_count, GetPresentModeName(), refresh_period.count());
 }
 
-bool Swapchain::AcquireNextImage() {
+bool Swapchain::AcquireNextImage(const std::atomic_bool& closing) {
     if (needs_recreation) {
         return false;
     }
@@ -154,22 +160,29 @@ bool Swapchain::AcquireNextImage() {
     MICROPROFILE_SCOPE(Vulkan_Acquire);
     CITRA_TRACE_SCOPE("vkAcquireNextImageKHR");
     const vk::Device device = instance.GetDevice();
-    const vk::Result result =
-        device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
-                                   image_acquired[frame_index], VK_NULL_HANDLE, &image_index);
+    vk::Result result;
+    do {
+        if (closing) {
+            return false;
+        }
+        GpuFault::Check();
+        result = device.acquireNextImageKHR(swapchain, 250000000, image_acquired[frame_index],
+                                            VK_NULL_HANDLE, &image_index);
+    } while (result == vk::Result::eTimeout || result == vk::Result::eNotReady);
 
     switch (result) {
     case vk::Result::eSuccess:
-        break;
     case vk::Result::eSuboptimalKHR:
+        // Both results acquired an image and signalled the semaphore. Consume it.
+        break;
     case vk::Result::eErrorSurfaceLostKHR:
     case vk::Result::eErrorOutOfDateKHR:
+        reuse_surface = result == vk::Result::eErrorOutOfDateKHR;
         needs_recreation = true;
         break;
     default:
-        LOG_CRITICAL(Render_Vulkan, "Swapchain acquire returned unknown result {}", result);
-        UNREACHABLE();
-        break;
+        GpuFault::Driver("acquire", static_cast<int>(result));
+        throw GpuFault::Cancelled{};
     }
 
     return !needs_recreation;
@@ -196,12 +209,12 @@ std::optional<u32> Swapchain::Acquire(vk::Semaphore semaphore,
         return std::nullopt;
     case vk::Result::eErrorSurfaceLostKHR:
     case vk::Result::eErrorOutOfDateKHR:
+        reuse_surface = result == vk::Result::eErrorOutOfDateKHR;
         needs_recreation = true;
         return std::nullopt;
     default:
-        LOG_CRITICAL(Render_Vulkan, "Swapchain acquire returned unknown result {}", result);
-        needs_recreation = true;
-        return std::nullopt;
+        GpuFault::Driver("direct acquire", static_cast<int>(result));
+        throw GpuFault::Cancelled{};
     }
 }
 
@@ -236,14 +249,15 @@ void Swapchain::Present(u32 image, vk::Semaphore ready, u32 present_id, u64 desi
     try {
         [[maybe_unused]] vk::Result result = instance.GetPresentQueue().presentKHR(present_info);
     } catch (vk::OutOfDateKHRError&) {
+        reuse_surface = true;
         needs_recreation = true;
         return;
     } catch (vk::SurfaceLostKHRError&) {
         needs_recreation = true;
         return;
     } catch (const vk::SystemError& err) {
-        LOG_CRITICAL(Render_Vulkan, "Swapchain presentation failed {}", err.what());
-        UNREACHABLE();
+        GpuFault::Driver("present", err.code().value(), err.what());
+        throw GpuFault::Cancelled{};
     }
 }
 
@@ -265,7 +279,7 @@ void Swapchain::FindPresentFormat() {
 
     // If there is a single undefined surface format, the device doesn't care, so we'll just use
     // RGBA.
-    if (formats[0].format == vk::Format::eUndefined) {
+    if (formats.size() == 1 && formats.front().format == vk::Format::eUndefined) {
         surface_format.format = vk::Format::eR8G8B8A8Unorm;
         surface_format.colorSpace = vk::ColorSpaceKHR::eSrgbNonlinear;
         return;
@@ -283,7 +297,8 @@ void Swapchain::FindPresentFormat() {
         return;
     }
 
-    UNREACHABLE_MSG("Unable to find required swapchain format!");
+    GpuFault::Report(GpuFault::Reason::Driver, "surface format", "No usable swapchain format");
+    throw GpuFault::Cancelled{};
 }
 
 void Swapchain::SetPresentMode() {
@@ -469,6 +484,10 @@ void Swapchain::SetupImages() {
     vk::Device device = instance.GetDevice();
     images = device.getSwapchainImagesKHR(swapchain);
     image_count = static_cast<u32>(images.size());
+    if (!image_count) {
+        GpuFault::Report(GpuFault::Reason::Driver, "swapchain images", "No presentation images");
+        throw GpuFault::Cancelled{};
+    }
 
     if (instance.HasDebuggingToolAttached()) {
         for (u32 i = 0; i < image_count; ++i) {

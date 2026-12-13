@@ -40,6 +40,7 @@ import kotlinx.coroutines.withContext
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.HomeNavigationDirections
 import org.citra.citra_emu.R
+import org.citra.citra_emu.utils.CrashLogs
 import org.citra.citra_emu.adapters.HomeSettingAdapter
 import org.citra.citra_emu.databinding.DialogSoftwareKeyboardBinding
 import org.citra.citra_emu.databinding.FragmentHomeSettingsBinding
@@ -318,11 +319,36 @@ class HomeSettingsFragment : Fragment() {
 
     private fun shareLog() {
         if (shareJob?.isActive == true) return
+        shareJob = viewLifecycleOwner.lifecycleScope.launch {
+            val saved = withContext(Dispatchers.IO) { CrashLogs.reports() }
+            if (saved.isEmpty()) {
+                sendLog(null)
+                return@launch
+            }
+            val labels = listOf(getString(R.string.compat_normal_log)) + saved.map {
+                getString(R.string.compat_saved_log, java.util.Date(it.lastModified()))
+            }
+            MaterialAlertDialogBuilder(requireContext())
+                .setTitle(R.string.share_log)
+                .setItems(labels.toTypedArray()) { _, index -> sendLog(saved.getOrNull(index - 1)) }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+    }
+
+    private fun sendLog(saved: java.io.File?) {
         val app = requireContext().applicationContext
         val launched = Log.gameLaunched
         shareJob = viewLifecycleOwner.lifecycleScope.launch {
             try {
                 val uri = withContext(Dispatchers.IO) {
+                    if (saved != null) {
+                        val snapshot = createLogSnapshot(app.cacheDir, true) { saved.inputStream() }
+                            ?: return@withContext null
+                        return@withContext FileProvider.getUriForFile(
+                            app, "${app.packageName}.sharedlogs", snapshot
+                        )
+                    }
                     Log.flush()
                     val logs = DocumentFile.fromTreeUri(app, PermissionsHandler.citraDirectory)
                         ?.findFile("log") ?: return@withContext null

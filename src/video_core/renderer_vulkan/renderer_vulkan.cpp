@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include "common/gpu_fault.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -374,9 +375,25 @@ RendererVulkan::~RendererVulkan() {
     system.frame_limiter.SetPacingScale(1.0);
 
     vk::Device device = instance.GetDevice();
-    scheduler.Finish();
-    main_present_window.WaitPresent();
-    device.waitIdle();
+    main_present_window.PrepareShutdown();
+    if (secondary_present_window_ptr) {
+        secondary_present_window_ptr->PrepareShutdown();
+    }
+    GpuFault::Guard("renderer drain", [&] { scheduler.Finish(); });
+    // A suspended window can be waiting indefinitely for another surface.
+    // Join presentation before waiting for device idle and destroying images.
+    main_present_window.StopPresentation();
+    if (secondary_present_window_ptr) {
+        secondary_present_window_ptr->StopPresentation();
+    }
+    const bool failed_before_idle = GpuFault::Failed();
+    if (failed_before_idle) {
+        scheduler.StopWorker();
+    }
+    GpuFault::Guard("renderer idle", [&] { device.waitIdle(); });
+    if (!failed_before_idle && GpuFault::Failed()) {
+        scheduler.StopWorker();
+    }
 
     device.destroyShaderModule(present_vertex_shader);
     for (u32 i = 0; i < PRESENT_PIPELINES; i++) {

@@ -1,18 +1,31 @@
 # Azahar-RF-GP
 
-**1.0.0 · Android 10+ · ARM64 · Vulkan**
+**1.0.1 · Android 10+ · ARM64 · Vulkan**
 
-[下载 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.0.0/Azahar-RF-GP-1.0.0-arm64.apk) · [发布说明与校验文件](https://github.com/BaruaBee/Azahar-RF-GP/releases/tag/gp-v1.0.0) · [与原版 RF 对比](https://github.com/BaruaBee/Azahar-RF-GP/compare/b36570a5ad88ab60a60714a3f1634e0df85a6371...gp-v1.0.0) · [构建指南](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.0/tools/rf-plus/BUILD.md) · [回归测试](https://github.com/BaruaBee/Azahar-RF-GP/tree/gp-v1.0.0/tools/rf-plus/tests)
+[下载 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.0.1/Azahar-RF-GP-1.0.1-arm64.apk) · [发布说明与校验文件](https://github.com/BaruaBee/Azahar-RF-GP/releases/tag/gp-v1.0.1) · [与原版 RF 对比](https://github.com/BaruaBee/Azahar-RF-GP/compare/b36570a5ad88ab60a60714a3f1634e0df85a6371...gp-v1.0.1) · [构建指南](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.1/tools/rf-plus/BUILD.md) · [回归测试](https://github.com/BaruaBee/Azahar-RF-GP/tree/gp-v1.0.1/tools/rf-plus/tests)
 
 Azahar-RF-GP 是 [Azahar RF](https://github.com/rfandango/azahar-rf) 的非官方 Android fork。1.0.0 从 Stability1 整理而来，接替原来的 RF Plus 性能实验版。首版集中处理三个日常问题，分别是首次进入新场景时的着色器卡顿、双屏渲染的额外开销，以及覆盖安装中断后的数据恢复。
 
 > **升级前请先在游戏内保存进度，并备份整个用户目录。** 本包沿用旧版 AOSP 公开测试签名，持有公开密钥材料的第三方也能签出同证书 APK。请从本仓库 Releases 下载并核对 SHA-256。
 
+## 1.0.1 更新内容
+
+- **即时存档**　读档前检查文件完整性、游戏和模拟机型。覆盖时先校验临时文件，再替换目标。主档和可识别的备份可分别读取，旧版第 11 槽保留只读入口。读出备份后，建议先在空槽保存，再使用游戏内存档。
+- **Vulkan 兼容性**　按实际缓冲区容量安排绘制和纹理传输，必要时采用 CPU 顶点处理或分批绘制。修正部分设备的内存对齐、显示切换及重建交换链后沿用旧帧索引的问题。默认画质和双遍绘制开关保持原样。
+- **故障处理**　遇到已识别的设备丢失、图形管线失败或容量不足时，尝试解除等待、结束本局并显示原因。未保存的进度可能丢失。驱动内部崩溃、系统强制关闭或长时间无响应仍可能导致应用退出或卡住。
+- **日志**　主页设置中的「分享日志文件」可选择最近三次异常或中断记录，每份最多保留日志末尾 512 KiB，另附版本和游戏 ID。程序不会自动上传。强制停止也会产生中断记录，分享前请检查个人路径等信息。
+
+### 升级与验证
+
+适用于 Android 10 及以上 ARM64 设备，使用 Vulkan。升级前请先在游戏内保存并备份用户目录。旧即时存档仍受游戏版本、补丁、机型和核心状态影响，无法保证每份都能恢复。
+
+已通过 ARM64 构建、APK 校验及桌面模拟测试，覆盖 20 万次缓冲区映射、100 轮并发着色器测试、1,000 种三角形批量大小、即时存档恢复和日志轮换。尚未在 Android 真机上复现特定游戏闪退或测量帧率。需要回退或拆分绘制时可能短暂卡顿。
+
 ## 选哪个分支
 
 | 分支 | 内容 |
 | --- | --- |
-| [performance](https://github.com/BaruaBee/Azahar-RF-GP/tree/performance) | GP 的开发分支。要复现 1.0.0，请检出 [gp-v1.0.0](https://github.com/BaruaBee/Azahar-RF-GP/tree/gp-v1.0.0)。 |
+| [performance](https://github.com/BaruaBee/Azahar-RF-GP/tree/performance) | GP 的开发分支。要复现 1.0.1，请检出 [gp-v1.0.1](https://github.com/BaruaBee/Azahar-RF-GP/tree/gp-v1.0.1)。 |
 | [main](https://github.com/BaruaBee/Azahar-RF-GP/tree/main) | 保留 [Compat2](https://github.com/BaruaBee/Azahar-RF-Plus-Compat2/releases/tag/compat2-settings-b36570a5a) 的代码和 RF 性能策略，适合做兼容性对照。 |
 | [upstream-rf](https://github.com/BaruaBee/Azahar-RF-GP/tree/upstream-rf) | 本次比对的 RF 原始提交 `b36570a5a`，对应 [b36570a5a-rc](https://github.com/rfandango/azahar-rf/releases/tag/b36570a5a-rc)。 |
 
@@ -56,7 +69,7 @@ RF 已有异步编译与磁盘缓存。GP 调整了任务顺序、等待方式�
 
 - 移植 [AzaharPlus 文件与系统组件支持](https://github.com/BaruaBee/Azahar-RF-GP/commit/340913ad0615b03edd42628f1d09e831358396d1)，补充 `.z3ds` 识别和内容加载逻辑。在系统文件页面可按地区选择最小系统、旧版或新版 3DS 组件。系统组件安装中断时已完成的组件会保留。请仅使用有权使用的内容。
 - 遇到部分汉字显示为问号，可以**长按该游戏 → 单独设置 → 系统 → 共享字体 → 内置中文**。重启后从游戏内存档读档。内置字库有 12,585 个字符，其中 11,450 个汉字，覆盖 GB 2312 的全部 6,763 个汉字。保留原有 7,479 个字符的排版前进宽度与行距，修正特殊符号边缘裁剪。自带字库或自定义编码的游戏仍可能缺字。
-- 支持校验后导入共享字体，导入副本由各游戏共用，保留原机 NAND 文件。只想修复一款游戏时优先用单独设置。[字库来源、许可与回退顺序](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.0/tools/font1/README.md)
+- 支持校验后导入共享字体，导入副本由各游戏共用，保留原机 NAND 文件。只想修复一款游戏时优先用单独设置。[字库来源、许可与回退顺序](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.1/tools/font1/README.md)
 - 分享日志时生成可供接收应用读取的快照。排查字体问题可搜索 `[Font1]`，其中 `loaded=bundled-zh` 表示游戏已请求并收到内置字库。公开日志前请检查个人路径等信息。
 
 ## 性能数据怎么读
@@ -71,7 +84,7 @@ RF 已有异步编译与磁盘缓存。GP 调整了任务顺序、等待方式�
 | 同一负载，访问帧缓冲条目 | Perf1 | 4,977,031 | 1,176,039 | 76.4% |
 | 513 条集中排队的缓存记录，写入调用 | Perf1 | 513 | 129 | 74.9% |
 
-缓冲测试包含 10,667 次回绕，每次映射所需的完成进度均与旧逻辑相同。等待调用包含已经完成、可立即返回的检查。缓存测试的输出逐字节一致，新旧读写可交叉验证。[RF 缓冲区实现](https://github.com/rfandango/azahar-rf/blob/b36570a5ad88ab60a60714a3f1634e0df85a6371/src/video_core/renderer_vulkan/vk_stream_buffer.cpp) · [测试方法](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.0/tools/rf-plus/tests/README.md) · [原始记录](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.0/tools/rf-plus/tests/stability1-results.txt)
+缓冲测试包含 10,667 次回绕，每次映射所需的完成进度均与旧逻辑相同。等待调用包含已经完成、可立即返回的检查。缓存测试的输出逐字节一致，新旧读写可交叉验证。[RF 缓冲区实现](https://github.com/rfandango/azahar-rf/blob/b36570a5ad88ab60a60714a3f1634e0df85a6371/src/video_core/renderer_vulkan/vk_stream_buffer.cpp) · [测试方法](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.1/tools/rf-plus/tests/README.md) · [原始记录](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.1/tools/rf-plus/tests/stability1-results.txt)
 
 ### 理想条件下能省多少
 
@@ -100,19 +113,19 @@ RF 已有异步编译与磁盘缓存。GP 调整了任务顺序、等待方式�
 
 ## 安装与构建
 
-包名 `io.github.rfandango.azahar`，本次发布的 versionCode 为 `34554269`。同包名、同签名且版本号允许时可以覆盖更新 Perf2.1 或 Stability1。同一 Android 用户下无法并排安装，降级通常会被系统拒绝。若提示签名冲突，请先核对来源并备份，避免直接卸载。应用内更新检查仍指向 RF 上游，GP 更新请看 [Releases](https://github.com/BaruaBee/Azahar-RF-GP/releases)。
+包名 `io.github.rfandango.azahar`，本次发布的 versionCode 为 `34556414`。同包名、同签名且版本号允许时可以覆盖更新 GP 1.0.0 和本项目的 Compat1 测试包。同一 Android 用户下无法并排安装，降级通常会被系统拒绝。若提示签名冲突，请先核对来源并备份，避免直接卸载。应用内更新检查仍指向 RF 上游，GP 更新请看 [Releases](https://github.com/BaruaBee/Azahar-RF-GP/releases)。
 
 ```powershell
-Get-FileHash .\Azahar-RF-GP-1.0.0-arm64.apk -Algorithm SHA256
+Get-FileHash .\Azahar-RF-GP-1.0.1-arm64.apk -Algorithm SHA256
 ```
 
-本次 APK 的 SHA-256 为 `2dc8d48a0e4c67b49314dd3e00c17040672177488d159680617da6f2711ac4c5`。自行编译时版本号与签名可能不同。
+本次 APK 的 SHA-256 为 `be6c937abceefef49abd6107533b610c9993d41a82c0af964a516846490c8c54`。自行编译时版本号与签名可能不同。
 
 ```sh
-git clone --recursive --branch gp-v1.0.0 https://github.com/BaruaBee/Azahar-RF-GP.git
+git clone --recursive --branch gp-v1.0.1 https://github.com/BaruaBee/Azahar-RF-GP.git
 ```
 
-[构建和同步上游](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.0/tools/rf-plus/BUILD.md) · [版本与依赖清单](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.0/tools/rf-plus/baseline.json) · [RF 原始说明](README-RF.md)
+[构建和同步上游](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.1/tools/rf-plus/BUILD.md) · [版本与依赖清单](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.1/tools/rf-plus/baseline.json) · [RF 原始说明](README-RF.md)
 
 ## 来源与许可
 

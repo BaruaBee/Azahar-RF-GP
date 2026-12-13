@@ -29,7 +29,7 @@ public:
     void Create(u32 width, u32 height, vk::SurfaceKHR surface, bool low_refresh_rate);
 
     /// Acquires the next image in the swapchain.
-    bool AcquireNextImage();
+    bool AcquireNextImage(const std::atomic_bool& closing);
 
     /// Acquires an image, which is free to be drawn into once the semaphore is signalled, and says
     /// which. Nothing if none came free in that time, or if the swapchain has to be made anew
@@ -54,6 +54,10 @@ public:
     /// Whether the swapchain cannot be used any more and has to be made anew
     bool NeedsRecreation() const {
         return needs_recreation;
+    }
+
+    bool CanReuseSurface() const {
+        return reuse_surface;
     }
 
     /// Presents the current image and move to the next one. A present_id other than zero asks
@@ -187,6 +191,7 @@ private:
     u32 image_index = 0;
     u32 frame_index = 0;
     bool needs_recreation = true;
+    bool reuse_surface = false;
     bool low_refresh_rate;
 };
 

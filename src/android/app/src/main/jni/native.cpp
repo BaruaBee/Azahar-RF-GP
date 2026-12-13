@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include "common/gpu_fault.h"
 #include <algorithm>
 #include <chrono>
 #include <codecvt>
@@ -457,6 +458,16 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
     // (Dragon Quest VIII with a pack of 6763 files: 7.6 s, and the dialog at every start).
     system.LeaveCustomTexturesToFrontend();
 
+    // A failed renderer constructor can leave a partially initialized guest.
+    // Release it on unwinding, including before the game loop is reached.
+    bool run_started = false;
+    const int exceptions = std::uncaught_exceptions();
+    SCOPE_EXIT({
+        startup_load_state_slot.store(-1, std::memory_order_release);
+        if (std::uncaught_exceptions() > exceptions || system.IsPoweredOn() || run_started) {
+            TryShutdown();
+        }
+    });
     const Core::System::ResultStatus load_result{
         system.Load(*window, filepath, secondary_window.get())};
 
@@ -483,11 +494,7 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
 
     LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Complete, 0, 0, "");
 
-    SCOPE_EXIT({
-        startup_load_state_slot.store(-1, std::memory_order_release);
-        TryShutdown();
-    });
-
+    run_started = true;
     if (opengl_windows) {
         present_thread = std::jthread(PresentLoop);
     }
@@ -495,7 +502,7 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
     system.RegisterCoreLoopThreadId();
 
     const int startup_slot = startup_load_state_slot.exchange(-1, std::memory_order_acq_rel);
-    if (startup_slot >= 0) {
+    if (startup_slot >= 0 && Core::ValidStateRequest(startup_slot, false)) {
         LOG_INFO(Frontend, "Loading startup save state slot {}", startup_slot);
         system.SendSignal(Core::System::Signal::Load, static_cast<u32>(startup_slot));
     }
@@ -504,6 +511,10 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
     while (!stop_run) {
         if (!pause_emulation) {
             const auto result = system.RunLoop();
+            if (GpuFault::Failed()) [[unlikely]] {
+                LOG_ERROR(Frontend, "[Compat1] Ending graphics session title={:016X}", program_id);
+                return Core::System::ResultStatus::ShutdownRequested;
+            }
             if (result == Core::System::ResultStatus::Success) {
                 continue;
             }
@@ -514,7 +525,8 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
                 if (handler) {
                     handler->DisableSensors();
                 }
-                if (!HandleCoreError(result, system.GetStatusDetails())) {
+                if (!HandleCoreError(result, system.GetStatusDetails()) ||
+                    result == Core::System::ResultStatus::ErrorCoreExceptionRaised) {
                     // Frontend requests us to abort, return a shutdown request.
                     return Core::System::ResultStatus::ShutdownRequested;
                 }
@@ -1262,7 +1274,7 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_isShaderPresetSupported(
     return supported;
 }
 
-void Java_org_citra_citra_1emu_NativeLibrary_run__Ljava_lang_String_2(JNIEnv* env,
+jint Java_org_citra_citra_1emu_NativeLibrary_run__Ljava_lang_String_2(JNIEnv* env,
                                                                       [[maybe_unused]] jobject obj,
                                                                       jstring j_path) {
     const std::string path = GetJString(env, j_path);
@@ -1282,8 +1294,17 @@ void Java_org_citra_citra_1emu_NativeLibrary_run__Ljava_lang_String_2(JNIEnv* en
         RecoverTitles();
     }
     const bool ready = !cia_recovery_needed || pending_title != 0;
-    const auto result = ready ? RunCitra(path) : Core::System::ResultStatus::ErrorLoader;
+    GpuFault::reason.store(GpuFault::Reason::None);
+    auto result = Core::System::ResultStatus::ErrorLoader;
+    if (ready) {
+        GpuFault::Guard("game launch or execution", [&] { result = RunCitra(path); });
+    }
+    const auto fault = GpuFault::reason.load();
     title_lock.unlock();
+    if (fault != GpuFault::Reason::None) {
+        Common::Log::Flush();
+        return static_cast<jint>(fault);
+    }
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     // The driver's log and what else was written for this game, to where the user finds it
     Common::Diagnostics::CollectFiles();
@@ -1292,6 +1313,7 @@ void Java_org_citra_citra_1emu_NativeLibrary_run__Ljava_lang_String_2(JNIEnv* en
         env->CallStaticVoidMethod(IDCache::GetNativeLibraryClass(),
                                   IDCache::GetExitEmulationActivity(), static_cast<int>(result));
     }
+    return 0;
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_reloadCameraDevices([[maybe_unused]] JNIEnv* env,
@@ -1483,12 +1505,16 @@ static jobjectArray BuildSavestateInfoArray(JNIEnv* env,
     const jclass savestate_info_class = IDCache::GetSavestateInfoClass();
     const auto slot_field = env->GetFieldID(savestate_info_class, "slot", "I");
     const auto date_field = env->GetFieldID(savestate_info_class, "time", "Ljava/util/Date;");
+    const auto token_field = env->GetFieldID(savestate_info_class, "token", "J");
+    const auto unavailable_field = env->GetFieldID(savestate_info_class, "unavailable", "Z");
 
     const jobjectArray array =
         env->NewObjectArray(static_cast<jsize>(savestates.size()), savestate_info_class, nullptr);
     for (std::size_t i = 0; i < savestates.size(); ++i) {
         const jobject object = env->AllocObject(savestate_info_class);
         env->SetIntField(object, slot_field, static_cast<jint>(savestates[i].slot));
+        env->SetLongField(object, token_field, static_cast<jlong>(savestates[i].token));
+        env->SetBooleanField(object, unavailable_field, savestates[i].unavailable);
         env->SetObjectField(object, date_field,
                             env->NewObject(date_class, date_constructor,
                                            static_cast<jlong>(savestates[i].time * 1000)));
@@ -1510,7 +1536,7 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfo(
         return nullptr;
     }
 
-    const auto savestates = Core::ListSaveStates(title_id, system.Movie().GetCurrentMovieID());
+    const auto savestates = Core::ListSaveStates(title_id, system.Movie().GetCurrentMovieID(), true);
     return BuildSavestateInfoArray(env, savestates);
 }
 
@@ -1519,7 +1545,7 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfoForTitle(
     if (title_id == 0) {
         return nullptr;
     }
-    const auto savestates = Core::ListSaveStates(static_cast<u64>(title_id), 0);
+    const auto savestates = Core::ListSaveStates(static_cast<u64>(title_id), 0, true);
     return BuildSavestateInfoArray(env, savestates);
 }
 
@@ -1528,14 +1554,15 @@ void Java_org_citra_citra_1emu_NativeLibrary_setStartupLoadStateSlot(
     startup_load_state_slot.store(slot, std::memory_order_release);
 }
 
-void Java_org_citra_citra_1emu_NativeLibrary_saveState([[maybe_unused]] JNIEnv* env,
-                                                       [[maybe_unused]] jobject obj, jint slot) {
-    Core::System::GetInstance().SendSignal(Core::System::Signal::Save, slot);
+jboolean Java_org_citra_citra_1emu_NativeLibrary_saveState([[maybe_unused]] JNIEnv* env,
+                                                           [[maybe_unused]] jobject obj, jint slot,
+                                                           jlong expected) {
+    return Core::System::GetInstance().SendSignal(Core::System::Signal::Save, slot, expected);
 }
 
-void Java_org_citra_citra_1emu_NativeLibrary_loadState([[maybe_unused]] JNIEnv* env,
+jboolean Java_org_citra_citra_1emu_NativeLibrary_loadState([[maybe_unused]] JNIEnv* env,
                                                        [[maybe_unused]] jobject obj, jint slot) {
-    Core::System::GetInstance().SendSignal(Core::System::Signal::Load, slot);
+    return Core::System::GetInstance().SendSignal(Core::System::Signal::Load, slot);
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_logDeviceInfo([[maybe_unused]] JNIEnv* env,

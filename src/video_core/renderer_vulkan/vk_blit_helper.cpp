@@ -348,7 +348,7 @@ BlitHelper::BlitHelper(const Instance& instance_, Scheduler& scheduler_,
         instance, scheduler,
         vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eUniformTexelBuffer,
         stencil_size, BufferType::Stream);
-    stencil_capacity = stencil_size;
+    stencil_capacity = stencil_buffer->Capacity();
     stencil_view = device.createBufferView({
         .buffer = stencil_buffer->Handle(),
         .format = vk::Format::eR8Uint,

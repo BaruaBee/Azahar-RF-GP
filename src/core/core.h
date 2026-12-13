@@ -168,7 +168,7 @@ public:
 
     enum class Signal : u32 { None, Shutdown, Reset, Save, Load };
 
-    bool SendSignal(Signal signal, u32 param = 0);
+    bool SendSignal(Signal signal, u32 param = 0, u64 expected_state = 0);
 
     /// Request reset of the system
     void RequestReset(const std::string& chainload = "", std::optional<u8> mem_mode = {}) {
@@ -435,7 +435,7 @@ public:
         return save_state_status;
     }
 
-    void SaveState(u32 slot) const;
+    void SaveState(u32 slot, u64 expected_state = 0) const;
 
     void LoadState(u32 slot);
 
@@ -611,6 +611,8 @@ private:
     SaveStateStatus save_state_status = SaveStateStatus::NONE;
     SaveStateStatus save_state_request_status = SaveStateStatus::NONE;
     u32 save_state_slot = 0;
+    // Only the accepted save request owns this until finish_request releases it.
+    u64 expected_save_state = 0;
     std::chrono::steady_clock::time_point save_state_request_time{};
 
     ResultStatus status = ResultStatus::Success;

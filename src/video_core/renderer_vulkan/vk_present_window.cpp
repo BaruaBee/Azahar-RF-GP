@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include "common/gpu_fault.h"
 #include "common/checked.h"
 #include "common/hitch_tracker.h"
 #include "common/microprofile.h"
@@ -129,7 +130,11 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
     if (draws_into_swapchain) {
         MakeImageFrames();
         present_thread =
-            std::jthread([this](std::stop_token token) { DirectPresentThread(token); });
+            std::jthread([this](std::stop_token token) {
+            GpuFault::Guard("presentation", [&] { DirectPresentThread(token); });
+            free_cv.notify_all();
+            frame_cv.notify_all();
+        });
         return;
     }
 
@@ -170,27 +175,55 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
     }
 
     if (use_present_thread) {
-        present_thread = std::jthread([this](std::stop_token token) { PresentThread(token); });
+        present_thread = std::jthread([this](std::stop_token token) {
+            GpuFault::Guard("presentation", [&] { PresentThread(token); });
+            free_cv.notify_all();
+            frame_cv.notify_all();
+        });
+    }
+}
+
+void PresentWindow::PrepareShutdown() {
+    // A detached Android surface need not ever come back during shutdown.
+    {
+        std::scoped_lock lock{queue_mutex};
+        closing = true;
+    }
+    free_cv.notify_all();
+    frame_cv.notify_all();
+    recreate_surface_cv.notify_all();
+}
+
+void PresentWindow::StopPresentation() {
+    {
+        std::scoped_lock lock{queue_mutex};
+        closing = true;
+    }
+    free_cv.notify_all();
+    if (present_thread.joinable()) {
+        present_thread.request_stop();
+        frame_cv.notify_all();
+        present_thread.join();
     }
 }
 
 PresentWindow::~PresentWindow() {
     {
-        // (The render thread may be waiting for an image for a frame, see BindLate)
         std::scoped_lock lock{queue_mutex};
         closing = true;
     }
     free_cv.notify_all();
-    scheduler.Finish();
+    GpuFault::Guard("window drain", [&] { scheduler.Finish(); });
+    StopPresentation();
     const vk::Device device = instance.GetDevice();
+    if (GpuFault::Failed()) {
+        scheduler.StopWorker();
+    }
+    if (draws_into_swapchain || GpuFault::Failed()) {
+        std::scoped_lock lock{scheduler.submit_mutex, scheduler.present_mutex};
+        GpuFault::Guard("window idle", [&] { device.waitIdle(); });
+    }
     if (draws_into_swapchain) {
-        // It may be after an image, or wait for a surface that does not come any more
-        present_thread.request_stop();
-        present_thread.join();
-        {
-            std::scoped_lock lock{scheduler.submit_mutex, scheduler.present_mutex};
-            device.waitIdle();
-        }
         DestroyImageFrames();
     }
     // If the window is destroyed before the next_surface is
@@ -221,12 +254,16 @@ void PresentWindow::RecreateFrame(Frame* frame, u32 width, u32 height) {
     vk::Device device = instance.GetDevice();
     if (frame->framebuffer) {
         device.destroyFramebuffer(frame->framebuffer);
+        frame->framebuffer = VK_NULL_HANDLE;
     }
     if (frame->image_view) {
         device.destroyImageView(frame->image_view);
+        frame->image_view = VK_NULL_HANDLE;
     }
     if (frame->image) {
         vmaDestroyImage(instance.GetAllocator(), frame->image, frame->allocation);
+        frame->image = VK_NULL_HANDLE;
+        frame->allocation = nullptr;
     }
 
     const vk::Format format = swapchain.GetSurfaceFormat().format;
@@ -255,8 +292,8 @@ void PresentWindow::RecreateFrame(Frame* frame, u32 width, u32 height) {
     VkResult result = vmaCreateImage(instance.GetAllocator(), &unsafe_image_info, &alloc_info,
                                      &unsafe_image, &frame->allocation, nullptr);
     if (result != VK_SUCCESS) [[unlikely]] {
-        LOG_CRITICAL(Render_Vulkan, "Failed allocating texture with error {}", result);
-        UNREACHABLE();
+        GpuFault::Driver("presentation image", static_cast<int>(result));
+        throw GpuFault::Cancelled{};
     }
     frame->image = vk::Image{unsafe_image};
 
@@ -392,7 +429,9 @@ Frame* PresentWindow::GetRenderFrame() {
                 frame_cv.notify_all();
             }
             // (All of them under way: the render thread is that far behind. Waited for.)
-            free_cv.wait(lock, [this] { return !late_in_use[next_late_frame] || closing; });
+            if (!GpuFault::Wait(free_cv, lock, [this] { return !late_in_use[next_late_frame] || closing; })) {
+                throw GpuFault::Cancelled{};
+            }
             if (late_in_use[next_late_frame]) {
                 // (The window is going away, and this place is still the render thread's: no
                 // frame is drawn any more)
@@ -421,7 +460,9 @@ Frame* PresentWindow::GetRenderFrame() {
             waits_for_image = free_queue.empty();
             frame_cv.notify_all();
         }
-        free_cv.wait(lock, [this] { return !free_queue.empty() || surface_lost; });
+        if (!GpuFault::Wait(free_cv, lock, [this] { return !free_queue.empty() || surface_lost; })) {
+            throw GpuFault::Cancelled{};
+        }
         waits_for_image = false;
         if (free_queue.empty()) {
             return nullptr;
@@ -434,33 +475,29 @@ Frame* PresentWindow::GetRenderFrame() {
 
     // Wait for free presentation frames
     std::unique_lock lock{free_mutex};
-    free_cv.wait(lock, [this] { return !free_queue.empty(); });
+    if (!GpuFault::Wait(free_cv, lock, [this] { return !free_queue.empty(); })) {
+        throw GpuFault::Cancelled{};
+    }
 
     // Take the frame from the queue
     Frame* frame = free_queue.front();
     free_queue.pop();
 
     vk::Device device = instance.GetDevice();
-    vk::Result result{};
-
-    const auto wait = [&]() {
-        result = device.waitForFences(frame->present_done, false, std::numeric_limits<u64>::max());
-        return result;
-    };
-
-    // Wait for the presentation to be finished so all frame resources are free
-    while (wait() != vk::Result::eSuccess) {
-        // Retry if the waiting times out
-        if (result == vk::Result::eTimeout) {
+    // A few Mali drivers report an interrupted ppoll as initialization failure.
+    unsigned interruptions = 0;
+    for (;;) {
+        GpuFault::Check();
+        const auto result = device.waitForFences(1, &frame->present_done, false, 250000000);
+        if (result == vk::Result::eSuccess) {
+            break;
+        }
+        if (result == vk::Result::eTimeout ||
+            (result == vk::Result::eErrorInitializationFailed && ++interruptions <= 8)) {
             continue;
         }
-
-        // eErrorInitializationFailed occurs on Mali GPU drivers due to them
-        // using the ppoll() syscall which isn't correctly restarted after a signal,
-        // we need to manually retry waiting in that case
-        if (result == vk::Result::eErrorInitializationFailed) {
-            continue;
-        }
+        GpuFault::Driver("presentation fence", static_cast<int>(result));
+        throw GpuFault::Cancelled{};
     }
 
     device.resetFences(frame->present_done);
@@ -479,7 +516,9 @@ void PresentWindow::BindLate(Frame* frame) {
             late_waits = true;
             UpdateImageWait();
         }
-        free_cv.wait(lock, [this] { return !free_queue.empty() || surface_lost || closing; });
+        if (!GpuFault::Wait(free_cv, lock, [this] { return !free_queue.empty() || surface_lost || closing; })) {
+            throw GpuFault::Cancelled{};
+        }
         if (late_waits) {
             late_waits = false;
             UpdateImageWait();
@@ -628,14 +667,18 @@ void PresentWindow::WaitPresent() {
     }
     if (draws_into_swapchain) {
         std::unique_lock lock{queue_mutex};
-        frame_cv.wait(lock, [this] { return present_queue.empty() && !is_showing; });
+        if (!GpuFault::Wait(frame_cv, lock, [this] { return present_queue.empty() && !is_showing; })) {
+            return;
+        }
         return;
     }
 
     // Wait for the present queue to be empty
     {
         std::unique_lock queue_lock{queue_mutex};
-        frame_cv.wait(queue_lock, [this] { return present_queue.empty(); });
+        if (!GpuFault::Wait(frame_cv, queue_lock, [this] { return present_queue.empty(); })) {
+            return;
+        }
     }
 
     // The above condition will be satisfied when the last frame is taken from the queue.
@@ -800,8 +843,10 @@ bool PresentWindow::RemakeImages(bool new_surface, std::stop_token token) {
             free_cv.notify_all();
 #ifdef ANDROID
             std::unique_lock lock{recreate_surface_mutex};
-            Common::CondvarWait(recreate_surface_cv, lock, token,
-                                [this] { return surface != next_surface; });
+            if (!swapchain.CanReuseSurface()) {
+                Common::CondvarWait(recreate_surface_cv, lock, token,
+                                    [this] { return surface != next_surface; });
+            }
             if (token.stop_requested()) {
                 return false;
             }
@@ -905,12 +950,22 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
 #ifdef ANDROID
         if (new_surface) {
             std::unique_lock lock{recreate_surface_mutex};
-            recreate_surface_cv.wait(lock, [this]() { return surface != next_surface; });
+            if (!swapchain.CanReuseSurface() &&
+                !GpuFault::Wait(recreate_surface_cv, lock,
+                                [this] { return surface != next_surface || closing; })) {
+                throw GpuFault::Cancelled{};
+            }
+            if (closing) {
+                return;
+            }
             surface = next_surface;
         }
 #endif
-        std::scoped_lock submit_lock{scheduler.submit_mutex};
+        std::scoped_lock submit_lock{scheduler.submit_mutex, scheduler.present_mutex};
         graphics_queue.waitIdle();
+        if (instance.HasSeparatePresentQueue()) {
+            instance.GetPresentQueue().waitIdle();
+        }
         swapchain.Create(frame->width, frame->height, surface, low_refresh_rate);
         UpdateDisplay();
     };
@@ -936,7 +991,10 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
     if (is_main_window) {
         pacer.BeginImageWait(std::chrono::steady_clock::now());
     }
-    while (!swapchain.AcquireNextImage()) {
+    while (!swapchain.AcquireNextImage(closing)) {
+        if (closing) {
+            return;
+        }
         recreate_swapchain();
     }
     if (is_main_window) {
@@ -1057,9 +1115,9 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
 
         try {
             graphics_queue.submit(submit_info, frame->present_done);
-        } catch (vk::DeviceLostError& err) {
-            LOG_CRITICAL(Render_Vulkan, "Device lost during present submit: {}", err.what());
-            UNREACHABLE();
+        } catch (const vk::SystemError& error) {
+            GpuFault::Driver("presentation submit", error.code().value(), error.what());
+            throw GpuFault::Cancelled{};
         }
 
         Common::Hitches::NotePresentQueued(frame->present_id, frame->game_frame, frame->submitted,

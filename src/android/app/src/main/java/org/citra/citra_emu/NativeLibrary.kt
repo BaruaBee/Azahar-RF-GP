@@ -6,6 +6,7 @@ package org.citra.citra_emu
 
 import android.Manifest.permission
 import android.app.Dialog
+import android.content.Context
 import android.content.DialogInterface
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
@@ -183,7 +184,7 @@ object NativeLibrary {
     /**
      * Begins emulation.
      */
-    external fun run(path: String)
+    external fun run(path: String): Int
 
     // Surface Handling
     external fun surfaceChanged(surf: Surface)
@@ -338,12 +339,21 @@ object NativeLibrary {
     external fun downloadTitleFromNus(title: Long): InstallStatus
 
     private var coreErrorAlertResult = false
+    private var coreErrorAlertPending = false
     private val coreErrorAlertLock = Object()
 
     private fun onCoreErrorImpl(title: String, message: String, canContinue: Boolean) {
         val emulationActivity = sEmulationActivity.get()
-        if (emulationActivity == null) {
-            Log.error("[NativeLibrary] EmulationActivity not present")
+        if (emulationActivity == null || emulationActivity.isFinishing ||
+            emulationActivity.isDestroyed || emulationActivity.supportFragmentManager.isStateSaved
+        ) {
+            Log.error("[NativeLibrary] Cannot show core error after activity state was saved")
+            synchronized(coreErrorAlertLock) {
+                coreErrorAlertResult = canContinue && emulationActivity != null &&
+                    !emulationActivity.isFinishing && !emulationActivity.isDestroyed
+                coreErrorAlertPending = false
+                coreErrorAlertLock.notifyAll()
+            }
             return
         }
         val fragment = CoreErrorDialogFragment.newInstance(title, message, canContinue)
@@ -377,10 +387,14 @@ object NativeLibrary {
 
             CoreError.ErrorSavestate -> {
                 title = emulationActivity.getString(R.string.save_load_error)
-                message = emulationActivity.getString(
-                    R.string.savestate_error_message,
-                    TextUtils.htmlEncode(details)
-                )
+                message = when (details) {
+                    "SaveFix1:slot_changed" -> emulationActivity.getString(R.string.state_slot_changed)
+                    "SaveFix1:model_mismatch" -> emulationActivity.getString(R.string.state_model_mismatch)
+                    else -> emulationActivity.getString(
+                        R.string.savestate_error_message,
+                        TextUtils.htmlEncode(details)
+                    )
+                }
                 canContinue = true
             }
 
@@ -397,8 +411,13 @@ object NativeLibrary {
             }
 
             CoreError.ErrorCoreExceptionRaised -> {
-                title = emulationActivity.getString(R.string.fatal_error)
-                message = emulationActivity.getString(R.string.fatal_error_message)
+                if (details == "SaveFix1:restore_failed") {
+                    title = emulationActivity.getString(R.string.save_load_error)
+                    message = emulationActivity.getString(R.string.state_restore_failed)
+                } else {
+                    title = emulationActivity.getString(R.string.fatal_error)
+                    message = emulationActivity.getString(R.string.fatal_error_message)
+                }
                 canContinue = false
             }
 
@@ -426,17 +445,20 @@ object NativeLibrary {
             }
         }
 
-        // Show the AlertDialog on the main thread.
-        emulationActivity.runOnUiThread(Runnable { onCoreErrorImpl(title, message, canContinue) })
-
-        // Wait for the lock to notify that it is complete.
+        // A fast dismissal (or a backgrounded activity) may complete before wait().
         synchronized(coreErrorAlertLock) {
+            coreErrorAlertPending = true
+            coreErrorAlertResult = false
+            emulationActivity.runOnUiThread { onCoreErrorImpl(title, message, canContinue) }
             try {
-                coreErrorAlertLock.wait()
-            } catch (ignored: Exception) {
+                while (coreErrorAlertPending) coreErrorAlertLock.wait()
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                coreErrorAlertPending = false
+                return false
             }
+            return canContinue && coreErrorAlertResult
         }
-        return coreErrorAlertResult
     }
 
     @Keep
@@ -544,6 +566,12 @@ object NativeLibrary {
         }
 
         emulationActivity.runOnUiThread {
+            if (emulationActivity.isFinishing || emulationActivity.isDestroyed ||
+                emulationActivity.supportFragmentManager.isStateSaved
+            ) {
+                emulationActivity.finish()
+                return@runOnUiThread
+            }
             EmulationErrorDialogFragment.newInstance(resultCode).showNow(
                 emulationActivity.supportFragmentManager,
                 EmulationErrorDialogFragment.TAG
@@ -561,6 +589,10 @@ object NativeLibrary {
             val title: String
             val message: String
             when (coreError) {
+                CoreError.DeviceLost, CoreError.BufferLimit, CoreError.DriverError -> {
+                    title = getString(R.string.compat_title)
+                    message = getString(coreError.stringRes)
+                }
                 CoreError.ErrorGetLoader,
                 CoreError.ErrorLoaderErrorInvalidFormat,
                 CoreError.ErrorSystemMode -> {
@@ -738,24 +770,21 @@ object NativeLibrary {
 
     external fun setStartupLoadStateSlot(slot: Int)
 
-    external fun saveState(slot: Int)
+    // True means the core accepted this request. Actual I/O runs on its emulation thread.
+    external fun saveState(slot: Int, expected: Long): Boolean
+    external fun loadState(slot: Int): Boolean
 
-    fun loadStateIfAvailable(slot: Int): Boolean {
-        var available = false
-        getSavestateInfo()?.forEach {
-            if (it.slot == slot) {
-                available = true
-                return@forEach
-            }
+    fun quickLoadMessage(): Int {
+        val states = getSavestateInfo() ?: return R.string.state_busy
+        return when {
+            states.any { it.isReadable && it.slot == QUICKSAVE_SLOT } ->
+                if (loadState(QUICKSAVE_SLOT)) R.string.loading else R.string.state_busy
+            states.any { it.isRecovery && it.baseSlot == QUICKSAVE_SLOT } ->
+                R.string.state_backup_available
+            states.any { it.slot == QUICKSAVE_SLOT } -> R.string.state_slot_changed
+            else -> R.string.quickload_not_found
         }
-        if (available) {
-            loadState(slot)
-            return true
-        }
-        return false
     }
-
-    external fun loadState(slot: Int)
 
     /**
      * Logs the Citra version, Android version and, CPU.
@@ -1055,7 +1084,10 @@ object NativeLibrary {
         ErrorSavestateBuildMismatch(15, R.string.core_error_savestate_build_mismatch),
         ShutdownRequested(16, R.string.core_error_shutdown_requested),
         ErrorUnknown(17, R.string.core_error_unknown),
-        ErrorShaderCacheCrash(18, R.string.core_error_shader_cache_crash);
+        ErrorShaderCacheCrash(18, R.string.core_error_shader_cache_crash),
+        DeviceLost(1001, R.string.compat_device_lost),
+        BufferLimit(1002, R.string.compat_buffer_limit),
+        DriverError(1003, R.string.compat_driver_error);
 
         companion object {
             fun fromInt(value: Int): CoreError = entries.find { it.value == value } ?: ErrorUnknown
@@ -1109,7 +1141,10 @@ object NativeLibrary {
             if (!userChosen) {
                 coreErrorAlertResult = canContinue
             }
-            synchronized(coreErrorAlertLock) { coreErrorAlertLock.notify() }
+            synchronized(coreErrorAlertLock) {
+                coreErrorAlertPending = false
+                coreErrorAlertLock.notifyAll()
+            }
         }
 
         companion object {
@@ -1137,8 +1172,29 @@ object NativeLibrary {
 
     @Keep
     class SaveStateInfo {
+        // slot is an opaque load request. Its upper bits distinguish recovery copies.
         var slot = 0
+        var token = 0L
+        var unavailable = false
         var time: Date? = null
+        val baseSlot get() = slot and 0xff
+        val isRecovery get() = slot != baseSlot
+        val isReadable get() = !unavailable && baseSlot <= SAVESTATE_SLOT_COUNT && (slot ushr 8) in 0..2
+
+        fun label(context: Context): String {
+            val text = if (baseSlot == QUICKSAVE_SLOT) {
+                context.getString(R.string.emulation_occupied_quicksave_slot, time)
+            } else {
+                context.getString(R.string.emulation_occupied_state_slot, baseSlot, time)
+            }
+            return when (slot ushr 8) {
+                1 -> context.getString(R.string.state_backup_label, text)
+                2 -> context.getString(R.string.state_previous_label, text)
+                else -> if (slot == SAVESTATE_SLOT_COUNT) {
+                    context.getString(R.string.state_legacy_label, text)
+                } else text
+            }
+        }
     }
 
     /**

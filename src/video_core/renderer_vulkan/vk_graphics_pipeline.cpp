@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include "common/gpu_fault.h"
 #include <atomic>
 #include <boost/container/static_vector.hpp>
 #ifdef __ANDROID__
@@ -434,7 +435,7 @@ bool GraphicsPipeline::TryBuild(bool wait_built, bool for_draw) {
                               draws_left_out.load(std::memory_order_relaxed) -
                                   (wait_built ? 0 : 1));
         }
-        if (found) {
+        if (found || GpuFault::Failed()) {
             return true;
         }
     }
@@ -481,7 +482,13 @@ bool GraphicsPipeline::BuildNowOrWait() {
     return false;
 }
 
-bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_draw, bool optimize) {
+bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_draw, bool optimize) try {
+    if (GpuFault::Failed()) [[unlikely]] {
+        if (!optimize) {
+            MarkDone();
+        }
+        return false;
+    }
     MICROPROFILE_SCOPE(Vulkan_Pipeline);
     CITRA_HITCH_SCOPE(ShaderCompile);
     // The fail_on_compile_required variant only asks the driver for an already-cached pipeline.
@@ -709,6 +716,15 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
 #ifdef CITRA_ENABLE_TRACE_MARKERS
             shader_wait_ms += ShaderTiming::MsSince(wait_start);
 #endif
+        }
+        // A module worker can finish with a null handle after a driver error.
+        // Do not send a pipeline containing it to Vulkan.
+        if (!shader->Handle()) [[unlikely]] {
+            GpuFault::Report(GpuFault::Reason::Driver, "graphics pipeline", "Missing shader module");
+            if (!optimize) {
+                MarkDone();
+            }
+            return false;
         }
         shader_stages[shader_count++] = vk::PipelineShaderStageCreateInfo{
             .stage = MakeShaderStage(i),
@@ -1054,6 +1070,14 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
         });
     }
     return true;
+} catch (const vk::SystemError& error) {
+    GpuFault::Driver("graphics pipeline", error.code().value(), error.what());
+    // Release any draw waiting for this worker. The binding path checks the
+    // session after acquiring completion, before accessing the failed handle.
+    if (!optimize) {
+        MarkDone();
+    }
+    return false;
 }
 
 } // namespace Vulkan

@@ -41,6 +41,14 @@ namespace Common::Compression {
  */
 [[nodiscard]] std::vector<u8> CompressDataZSTDDefault(std::span<const u8> source);
 
+// Savestate output can be hundreds of MiB smaller than the worst-case bound.
+// Only the first size bytes are initialized by the compressor.
+struct CompressedState {
+    std::unique_ptr<u8[]> data;
+    std::size_t size;
+};
+[[nodiscard]] CompressedState CompressState(std::span<const u8> source);
+
 /**
  * Gets the decompressed size of the specified Zstandard compressed memory region.
  *
@@ -69,6 +77,9 @@ public:
     explicit ZstdIStreamBuf(std::span<const u8> compressed);
     explicit ZstdIStreamBuf(std::function<std::size_t(u8*, std::size_t)> reader);
     ~ZstdIStreamBuf() override;
+
+    // Savestates have exactly one frame. Other stream users may concatenate frames.
+    void RequireSingleFrame();
 
     ZstdIStreamBuf(const ZstdIStreamBuf&) = delete;
     ZstdIStreamBuf& operator=(const ZstdIStreamBuf&) = delete;

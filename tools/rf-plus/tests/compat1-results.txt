@@ -1,0 +1,26 @@
+compat1-test
+Acquire success, suboptimal image, outdated, surface loss, device loss and closing OK
+Wait timeout, unnotified device loss, first error and cancellation OK
+Missing module signals the waiting draw, optimizer leaves publication alone OK
+Interrupted command, pending capture cleanup and reuse OK
+Noncoherent atom padding, compound alignment and coherent path OK
+Retired mapping held while pending and released on next map OK
+Capacity, commit, alignment, transfer growth dispatch, 32-bit wrap and 1000 triangle list sizes OK
+
+compatlogs
+Clean, stale, interrupted, deduplication, seek and stream tails, missing log and rotation OK
+
+vktestcompat
+Frame percentiles, threshold, pause, ring wrap and 5s window OK
+100 concurrent shader rounds, one claim each, overlap and publication OK
+200000 maps: 10667 wraps; records 200000 -> 31724; scheduler.Wait calls 193874 -> 11009; identical completion at every map
+4 partial Vulkan allocation states: cleanup order and repeat release passed
+
+resultscompat
+CST 256-byte header, legacy empty version, same revision, version mismatch, wrong title, bounded fields passed
+Early rejection and non-resumable late error routing passed
+Slot 11, independent backups, movie/title isolation, unreadable slot protected, 5000 files: 0 scans / 36 probes passed
+Both filesystems: stale menu, transient read, changed/missing target, old backup, quicksave and 1 GiB bounds passed
+Old/New 3DS memory layout classification: 512 combinations passed
+14 payload round trips, 93 preflight rejections, 46 commit/restart cases, unresolved backup preserved
+Pending and active save/load exclusion, slot bounds, quicksave passed

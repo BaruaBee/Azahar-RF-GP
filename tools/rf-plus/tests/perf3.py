@@ -88,7 +88,7 @@ code += r"""
 void Stages(std::array<Shader*,3> stages,bool fail_on_compile_required=false,bool optimize=false) {
     for(std::size_t i=0;i<stages.size();++i){
 """
-code += section(pipe,"        Shader* shader = stages[i];","        shader_stages[shader_count++]")
+code += section(pipe,"        Shader* shader = stages[i];","        if (!shader->Handle())")
 code += r"""
         assert(shader->module != 0);
     }
@@ -207,6 +207,35 @@ void Buffers(){
              <<"; scheduler.Wait calls "<<ref.scheduler.calls<<" -> "<<b.scheduler.calls
              <<"; identical completion at every map\n";
 }
-int main(){Frames(); Shaders(); Buffers();}
+#define VK_NULL_HANDLE 0
+namespace vk {
+using Buffer=unsigned;
+using DeviceMemory=unsigned;
+struct Device {
+    std::string& order;
+    void unmapMemory(unsigned m){ assert(m==2); order+='U'; }
+    void destroyBuffer(unsigned b){ assert(b==1); order+='D'; }
+    void freeMemory(unsigned m){ assert(m==2); order+='F'; }
+};
+}
+using u8=unsigned char;
+"""
+code += section(stream,"static void ReleaseBuffer(","StreamBuffer::~StreamBuffer()")
+code += r"""
+void ReleaseTests(){
+    for(unsigned stage=0;stage<4;stage++){
+        std::string order;
+        vk::Device device{order};
+        vk::Buffer buffer=stage>0?1:0;
+        vk::DeviceMemory memory=stage>1?2:0;
+        u8 byte{}, *mapped=stage>2?&byte:nullptr;
+        ReleaseBuffer(device, buffer, memory, mapped);
+        ReleaseBuffer(device, buffer, memory, mapped);
+        assert(!buffer && !memory && !mapped);
+        assert(order==(stage==0?"":stage==1?"D":stage==2?"DF":"UDF"));
+    }
+    std::cout<<"4 partial Vulkan allocation states: cleanup order and repeat release passed\n";
+}
+int main(){Frames(); Shaders(); Buffers(); ReleaseTests();}
 """
 Path(sys.argv[1]).write_text(code, encoding="utf-8")

@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include "common/gpu_fault.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
@@ -668,7 +669,7 @@ void PipelineCache::SaveDriverPipelineDiskCache() {
     std::scoped_lock lock{driver_cache_mutex};
 
     // Save Vulkan pipeline cache
-    if (!Settings::values.use_disk_shader_cache || !driver_pipeline_cache) {
+    if (GpuFault::Failed() || !Settings::values.use_disk_shader_cache || !driver_pipeline_cache) {
         return;
     }
 
@@ -680,7 +681,13 @@ void PipelineCache::SaveDriverPipelineDiskCache() {
     // holds it already. This is come by at every load of a save state and every exit, and
     // the cache grows with every pipeline that is new to it.
     const vk::Device device = instance.GetDevice();
-    const auto cache_data = device.getPipelineCacheData(*driver_pipeline_cache);
+    std::vector<u8> cache_data;
+    GpuFault::Guard("pipeline cache read", [&] {
+        cache_data = device.getPipelineCacheData(*driver_pipeline_cache);
+    });
+    if (GpuFault::Failed() || cache_data.empty()) {
+        return;
+    }
     if (cache_data.size() == driver_cache_stored_size) {
         LOG_INFO(Render_Vulkan, "The driver's pipeline cache is as stored ({} KB): not written",
                  cache_data.size() / 1024);
@@ -1009,6 +1016,7 @@ void PipelineCache::BindFound(GraphicsPipeline* pipeline, const PipelineInfo& in
                              built_here ? "built on the render thread" : "a worker had it");
                 }
             }
+            GpuFault::Check();
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
         }
 

@@ -296,6 +296,10 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
         // Attach a resource limit to the process based on the resource limit category
         const auto category = static_cast<Kernel::ResourceLimitCategory>(
             overlay_ncch->exheader_header.arm11_system_local_caps.resource_limit_category);
+        if (category > Kernel::ResourceLimitCategory::Other) {
+            LOG_ERROR(Loader, "Invalid resource limit category {}", static_cast<u32>(category));
+            return ResultStatus::ErrorInvalidFormat;
+        }
         process->resource_limit = system.Kernel().ResourceLimit().GetForCategory(category);
 
         // Update application max cpu setting. PM module uses the launch flags to determine
@@ -350,6 +354,10 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
 
         // On real HW this is done with FS:Reg, but we can be lazy
         auto fs_user = system.ServiceManager().GetService<Service::FS::FS_USER>("fs:USER");
+        if (!fs_user) {
+            LOG_ERROR(Loader, "Missing fs:USER during program registration");
+            return ResultStatus::Error;
+        }
         fs_user->RegisterProgramInfo(process->process_id, process->codeset->program_id, filepath);
 
         Service::FS::FS_USER::ProductInfo product_info{};

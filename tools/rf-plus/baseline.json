@@ -4,10 +4,10 @@
   "upstreamTag": "b36570a5a-rc",
   "upstreamApk": "https://github.com/rfandango/azahar-rf/releases/download/b36570a5a-rc/azahar-rf-b36570a5a-rc.apk",
   "upstreamSha256": "bb401d8537f96c42dba3c0c88b6c6b06bc5e0e32b0353eb98e27309cc40e8f11",
-  "versionName": "1.0.0-gp-b36570a5a-vanilla",
+  "versionName": "1.0.1-gp-b36570a5a-vanilla",
   "applicationId": "io.github.rfandango.azahar",
   "certificateSha256": "a40da80a59d170caa950cf15c18c454d47a39b26989d8b640ecd745ba71bf5dc",
-  "releaseTag": "gp-v1.0.0",
-  "versionCode": 34554269,
-  "releaseSha256": "2dc8d48a0e4c67b49314dd3e00c17040672177488d159680617da6f2711ac4c5"
+  "releaseTag": "gp-v1.0.1",
+  "versionCode": 34556414,
+  "releaseSha256": "be6c937abceefef49abd6107533b610c9993d41a82c0af964a516846490c8c54"
 }

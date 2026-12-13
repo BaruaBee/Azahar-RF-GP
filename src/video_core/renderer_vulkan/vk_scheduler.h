@@ -205,6 +205,7 @@ class Scheduler {
 public:
     explicit Scheduler(const Instance& instance);
     ~Scheduler();
+    void StopWorker();
 
     /// Sends the current execution context to the GPU.
     void Flush(vk::Semaphore signal = nullptr, vk::Semaphore wait = nullptr);
@@ -367,6 +368,22 @@ private:
 
     class CommandChunk final {
     public:
+        ~CommandChunk() {
+            Discard();
+        }
+
+        void Discard() {
+            // A cancelled chunk still owns the captured arguments of unexecuted commands.
+            while (first) {
+                auto* command = first;
+                first = first->GetNext();
+                command->~Command();
+            }
+            last = nullptr;
+            recorded_counts = command_offset = 0;
+            submit = false;
+        }
+
         void ExecuteAll(vk::CommandBuffer cmdbuf);
 
         template <typename T>

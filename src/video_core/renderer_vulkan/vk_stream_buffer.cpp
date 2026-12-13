@@ -6,6 +6,9 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <numeric>
+#include <utility>
+#include "common/gpu_fault.h"
 #include <algorithm>
 #include <limits>
 #include "common/alignment.h"
@@ -52,12 +55,12 @@ vk::MemoryPropertyFlags MakePropertyFlags(BufferType type) {
 }
 
 /// Get the preferred host visible memory type.
-u32 GetMemoryType(const vk::PhysicalDeviceMemoryProperties& properties, BufferType type) {
+u32 GetMemoryType(const vk::PhysicalDeviceMemoryProperties& properties, BufferType type, u32 mask = ~0u) {
     vk::MemoryPropertyFlags flags = MakePropertyFlags(type);
     std::optional<u32> preferred_type;
 
     // Try to find a memory type with all the requested flags
-    preferred_type = FindMemoryType(properties, flags);
+    preferred_type = FindMemoryType(properties, flags, mask);
     if (preferred_type) {
         return *preferred_type;
     }
@@ -82,21 +85,21 @@ u32 GetMemoryType(const vk::PhysicalDeviceMemoryProperties& properties, BufferTy
             continue;
         }
         flags &= ~remove_flag;
-        preferred_type = FindMemoryType(properties, flags);
+        preferred_type = FindMemoryType(properties, flags, mask);
         if (preferred_type) {
             return *preferred_type;
         }
     }
 
     // If still not found, try with only eHostVisible flag
-    preferred_type = FindMemoryType(properties, vk::MemoryPropertyFlagBits::eHostVisible);
+    preferred_type = FindMemoryType(properties, vk::MemoryPropertyFlagBits::eHostVisible, mask);
     if (preferred_type) {
         return *preferred_type;
     }
 
     // If we reach here, we couldn't find any suitable memory type
-    UNREACHABLE_MSG("Failed to find a suitable memory type for buffer type {}",
-                    BufferTypeName(type));
+    GpuFault::Report(GpuFault::Reason::Capacity, "memory type", "No compatible host-visible heap");
+    throw GpuFault::Cancelled{};
 }
 
 constexpr u64 WATCHES_INITIAL_RESERVE = 0x1000;
@@ -105,34 +108,110 @@ constexpr u64 WATCHES_RESERVE_CHUNK = 0x1000;
 } // Anonymous namespace
 
 StreamBuffer::StreamBuffer(const Instance& instance_, Scheduler& scheduler_,
-                           vk::BufferUsageFlags usage_, u64 size, BufferType type_)
+                           vk::BufferUsageFlags usage_, u64 size, BufferType type_, u64 minimum)
     : instance{instance_}, scheduler{scheduler_}, device{instance.GetDevice()},
       stream_buffer_size{size}, usage{usage_}, type{type_} {
-    CreateBuffers(size);
     ReserveWatches(current_watches, WATCHES_INITIAL_RESERVE);
     ReserveWatches(previous_watches, WATCHES_INITIAL_RESERVE);
+    CreateBuffers(size, minimum);
+}
+
+// A bind or map failure can occur after allocation. Release partial attempts too.
+static void ReleaseBuffer(vk::Device device, vk::Buffer& buffer, vk::DeviceMemory& memory,
+                          u8*& mapped) {
+    if (mapped) {
+        device.unmapMemory(memory);
+        mapped = nullptr;
+    }
+    if (buffer) {
+        device.destroyBuffer(buffer);
+        buffer = VK_NULL_HANDLE;
+    }
+    if (memory) {
+        device.freeMemory(memory);
+        memory = VK_NULL_HANDLE;
+    }
 }
 
 StreamBuffer::~StreamBuffer() {
-    device.unmapMemory(memory);
-    device.destroyBuffer(buffer);
-    device.freeMemory(memory);
+    ReleaseBuffer(device, buffer, memory, mapped);
+}
+
+u64 StreamBuffer::UsableBytes() const noexcept {
+    return !is_coherent && type == BufferType::Stream
+               ? Common::AlignDown<u64>(stream_buffer_size, instance.NonCoherentAtomSize())
+               : stream_buffer_size;
+}
+
+// Called on the decoder at the next reservation, never from Invalidate itself.
+// The caller still reads its span immediately after invalidating the mapping.
+void StreamBuffer::ReleaseReadbacks() {
+    auto* link = &prior_download;
+    while (*link) {
+        if ((*link)->pending_downloads) {
+            link = &(*link)->prior_download;
+        } else {
+            auto completed = std::move(*link);
+            *link = std::move(completed->prior_download);
+        }
+    }
+}
+
+void StreamBuffer::GrowTransfer(u32 required) {
+    // Only transfer buffers are replaceable: vertex bindings and texel views cache handles.
+    // Finish all users of the old handle first. Never release a late readback's CPU span.
+    scheduler.Finish();
+    GpuFault::Check();
+    const u64 target = std::min<u64>(std::numeric_limits<u32>::max(),
+                                     std::max<u64>(required, stream_buffer_size * 2));
+    auto replacement = std::make_unique<StreamBuffer>(instance, scheduler, usage, target, type,
+                                                       required);
+    LOG_INFO(Render_Vulkan, "[Compat1] {} transfer buffer grew from {} to {} bytes",
+             BufferTypeName(type), stream_buffer_size, replacement->stream_buffer_size);
+    std::swap(buffer, replacement->buffer);
+    std::swap(memory, replacement->memory);
+    std::swap(mapped, replacement->mapped);
+    std::swap(memory_size, replacement->memory_size);
+    std::swap(stream_buffer_size, replacement->stream_buffer_size);
+    std::swap(is_coherent, replacement->is_coherent);
+    if (type == BufferType::Download && pending_downloads) {
+        replacement->pending_downloads = std::exchange(pending_downloads, 0);
+        replacement->prior_download = std::move(prior_download);
+        prior_download = std::move(replacement);
+    }
+    invalidation_mark.reset();
+    current_watch_cursor = wait_cursor = wait_bound = offset = mapped_size = 0;
 }
 
 std::tuple<u8*, u32, bool> StreamBuffer::Map(u32 size, u64 alignment) {
-    if (!is_coherent && type == BufferType::Stream) {
-        size = Common::AlignUp(size, instance.NonCoherentAtomSize());
+    if (prior_download) [[unlikely]] {
+        ReleaseReadbacks();
     }
-
-    ASSERT(size <= stream_buffer_size);
+    // Host writes and GPU readbacks must not share a non-coherent atom
+    // with another in-flight reservation, even on a fallback memory heap.
+    const auto padded = [&] { return Common::AlignUp<u64>(size, instance.NonCoherentAtomSize()); };
+    u64 bytes = is_coherent ? size : padded();
+    if (bytes > stream_buffer_size) [[unlikely]] {
+        const u64 required = padded(); // the replacement heap may not be coherent
+        if (type == BufferType::Stream || required > std::numeric_limits<u32>::max()) {
+            LOG_ERROR(Render_Vulkan, "[Compat1] map requested={} available={}", bytes,
+                      stream_buffer_size);
+            GpuFault::Report(GpuFault::Reason::Capacity, "stream map", "Oversized reservation");
+            throw GpuFault::Cancelled{};
+        }
+        GrowTransfer(static_cast<u32>(required));
+        bytes = is_coherent ? size : required;
+    }
+    if (!is_coherent && alignment) {
+        alignment = std::lcm<u64>(alignment, instance.NonCoherentAtomSize());
+    }
+    size = static_cast<u32>(bytes);
     mapped_size = size;
-
-    if (alignment > 0) {
-        offset = Common::AlignUp(offset, alignment);
-    }
+    const u64 aligned = alignment ? Common::AlignUp<u64>(offset, alignment) : offset;
+    offset = static_cast<u32>(std::min(aligned, stream_buffer_size));
 
     bool invalidate{false};
-    if (offset + size > stream_buffer_size) {
+    if (u64{offset} + size > stream_buffer_size) {
         // The buffer would overflow, save the amount of used watches and reset the state.
         invalidate = true;
         invalidation_mark = current_watch_cursor;
@@ -145,19 +224,21 @@ std::tuple<u8*, u32, bool> StreamBuffer::Map(u32 size, u64 alignment) {
         wait_bound = 0;
     }
 
-    const u64 mapped_upper_bound = offset + size;
+    const u64 mapped_upper_bound = u64{offset} + size;
     WaitPendingOperations(mapped_upper_bound);
 
     return std::make_tuple(mapped + offset, offset, invalidate);
 }
 
 void StreamBuffer::Commit(u32 size) {
-    if (!is_coherent && type == BufferType::Stream) {
-        size = Common::AlignUp(size, instance.NonCoherentAtomSize());
+    const u64 bytes = !is_coherent
+                          ? Common::AlignUp<u64>(size, instance.NonCoherentAtomSize())
+                          : size;
+    if (bytes > mapped_size || bytes + offset > stream_buffer_size) [[unlikely]] {
+        GpuFault::Report(GpuFault::Reason::Capacity, "stream commit", "Reservation exceeded");
+        throw GpuFault::Cancelled{};
     }
-
-    ASSERT_MSG(size <= mapped_size, "Reserved size {} is too small compared to {}", mapped_size,
-               size);
+    size = static_cast<u32>(bytes);
 
     const vk::MappedMemoryRange range = {
         .memory = memory,
@@ -166,10 +247,13 @@ void StreamBuffer::Commit(u32 size) {
     };
 
     // (A download's range is invalidated when it is read, after the GPU wrote it: see Invalidate)
-    if (!is_coherent && type != BufferType::Download) {
+    if (!is_coherent && type != BufferType::Download && size != 0) {
         device.flushMappedMemoryRanges(range);
     }
 
+    if (type == BufferType::Download) {
+        ++pending_downloads;
+    }
     offset += size;
 
     // Between wraps the offsets grow monotonically. All writes in one submission
@@ -189,7 +273,18 @@ void StreamBuffer::Commit(u32 size) {
     watch.tick = tick;
 }
 
-void StreamBuffer::Invalidate(u32 at, u32 size) {
+void StreamBuffer::Invalidate(u32 at, u32 size, const u8* address) {
+    if (at > stream_buffer_size || size > stream_buffer_size - at || mapped + at != address) {
+        if (prior_download) {
+            prior_download->Invalidate(at, size, address);
+            return;
+        }
+        GpuFault::Report(GpuFault::Reason::Capacity, "readback", "Unknown mapping");
+        throw GpuFault::Cancelled{};
+    }
+    if (pending_downloads) {
+        --pending_downloads;
+    }
     if (is_coherent || type != BufferType::Download || size == 0) {
         return;
     }
@@ -207,7 +302,7 @@ void StreamBuffer::Invalidate(u32 at, u32 size) {
     });
 }
 
-void StreamBuffer::CreateBuffers(u64 preferred_size) {
+void StreamBuffer::CreateBuffers(u64 preferred_size, u64 minimum) {
     const vk::Device device = instance.GetDevice();
     const auto memory_properties = instance.GetPhysicalDevice().getMemoryProperties();
     const u32 preferred_type = GetMemoryType(memory_properties, type);
@@ -224,9 +319,10 @@ void StreamBuffer::CreateBuffers(u64 preferred_size) {
     vk::DeviceSize attempt_size = std::min(preferred_size, allocable_size);
 
     // Retry allocation until we reach minimum 8 KiB allocation size
-    const vk::DeviceSize min_buffer_size = std::min<vk::DeviceSize>(8_KiB, attempt_size);
+    const vk::DeviceSize min_buffer_size = minimum ? minimum :
+        std::min<vk::DeviceSize>(8_KiB, attempt_size);
 
-    while (attempt_size >= min_buffer_size) {
+    while (attempt_size && attempt_size >= min_buffer_size) {
         try {
             // Create buffer with current attempt size
             buffer = device.createBuffer({
@@ -241,13 +337,31 @@ void StreamBuffer::CreateBuffers(u64 preferred_size) {
             const auto& dedicated_requirements =
                 requirements_chain.get<vk::MemoryDedicatedRequirements>();
 
-            if (dedicated_requirements.prefersDedicatedAllocation) {
+            const u32 allowed = requirements.memoryRequirements.memoryTypeBits;
+            if (!allowed) {
+                device.destroyBuffer(buffer);
+                buffer = VK_NULL_HANDLE;
+                break;
+            }
+            u32 selected = preferred_type;
+            if (!(allowed & (1u << preferred_type))) {
+                try {
+                    selected = GetMemoryType(memory_properties, type, allowed);
+                } catch (const GpuFault::Cancelled&) {
+                    ReleaseBuffer(device, buffer, memory, mapped);
+                    throw;
+                }
+            }
+            is_coherent = static_cast<bool>(memory_properties.memoryTypes[selected].propertyFlags &
+                                            vk::MemoryPropertyFlagBits::eHostCoherent);
+            if (dedicated_requirements.requiresDedicatedAllocation ||
+                dedicated_requirements.prefersDedicatedAllocation) {
                 vk::StructureChain<vk::MemoryAllocateInfo, vk::MemoryDedicatedAllocateInfo>
                     alloc_chain{};
 
                 auto& alloc_info = alloc_chain.get<vk::MemoryAllocateInfo>();
                 alloc_info.allocationSize = requirements.memoryRequirements.size;
-                alloc_info.memoryTypeIndex = preferred_type;
+                alloc_info.memoryTypeIndex = selected;
 
                 auto& dedicated_alloc_info = alloc_chain.get<vk::MemoryDedicatedAllocateInfo>();
                 dedicated_alloc_info.buffer = buffer;
@@ -256,7 +370,7 @@ void StreamBuffer::CreateBuffers(u64 preferred_size) {
             } else {
                 memory = device.allocateMemory({
                     .allocationSize = requirements.memoryRequirements.size,
-                    .memoryTypeIndex = preferred_type,
+                    .memoryTypeIndex = selected,
                 });
             }
 
@@ -271,7 +385,7 @@ void StreamBuffer::CreateBuffers(u64 preferred_size) {
 
             LOG_INFO(Render_Vulkan, "Created {} buffer with size {} KiB (flags {})",
                      BufferTypeName(type), stream_buffer_size / 1024,
-                     vk::to_string(mem_type.propertyFlags));
+                     vk::to_string(memory_properties.memoryTypes[selected].propertyFlags));
 
             if (instance.HasDebuggingToolAttached()) {
                 SetObjectName(device, buffer, "StreamBuffer({}): {} KiB {}", BufferTypeName(type),
@@ -283,19 +397,23 @@ void StreamBuffer::CreateBuffers(u64 preferred_size) {
 
             return;
         } catch (const vk::SystemError& err) {
-            // Allocation failed, clean up and retry smaller
-            if (buffer) {
-                device.destroyBuffer(buffer);
-                buffer = VK_NULL_HANDLE;
+            ReleaseBuffer(device, buffer, memory, mapped);
+            if (err.code().value() == static_cast<int>(vk::Result::eErrorDeviceLost)) {
+                GpuFault::Driver("buffer allocation", err.code().value(), err.what());
+                throw GpuFault::Cancelled{};
             }
-
-            attempt_size /= 2;
+            LOG_WARNING(Render_Vulkan, "Retrying smaller {} buffer after {} KiB failed: {}",
+                        BufferTypeName(type), attempt_size / 1024, err.what());
+            if (attempt_size == min_buffer_size) {
+                break;
+            }
+            attempt_size = std::max(min_buffer_size, attempt_size / 2);
         }
     }
-
-    UNREACHABLE_MSG("Failed to allocate {} buffer of preferred size {} KiB (flags {})",
-                    BufferTypeName(type), preferred_size / 1024,
-                    vk::to_string(mem_type.propertyFlags));
+    LOG_ERROR(Render_Vulkan, "[Compat1] {} allocation failed preferred={} minimum={}",
+              BufferTypeName(type), preferred_size, min_buffer_size);
+    GpuFault::Report(GpuFault::Reason::Capacity, "allocation", "No usable stream buffer");
+    throw GpuFault::Cancelled{};
 }
 
 void StreamBuffer::ReserveWatches(std::vector<Watch>& watches, std::size_t grow_size) {

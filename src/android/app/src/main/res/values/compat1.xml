@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="compat_title">Graphics session ended</string>
+    <string name="compat_device_lost">Vulkan lost the device. Restart the game. If this happens again, try a different Vulkan driver.</string>
+    <string name="compat_buffer_limit">The GPU buffer could not fit this request. Try a lower resolution or disable custom textures.</string>
+    <string name="compat_driver_error">The graphics driver reported an error. Restart the game or try another Vulkan driver.</string>
+    <string name="compat_normal_log">Standard emulator log</string>
+    <string name="compat_saved_log">Interrupted session · %1$tF %1$tT</string>
+</resources>

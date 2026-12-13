@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include "common/gpu_fault.h"
 #include <memory>
 #include <string>
 #include <SPIRV/GlslangToSpv.h>
@@ -237,6 +238,9 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
     try {
         return device.createShaderModule(shader_info);
     } catch (vk::SystemError& err) {
+        if (err.code().value() == static_cast<int>(vk::Result::eErrorDeviceLost)) {
+            GpuFault::Driver("shader module", err.code().value(), err.what());
+        }
         LOG_ERROR(Render_Vulkan, "{}", err.what());
     }
 

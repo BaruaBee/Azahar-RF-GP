@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <span>
 #include <tuple>
@@ -27,7 +28,7 @@ class StreamBuffer final {
 public:
     explicit StreamBuffer(const Instance& instance, Scheduler& scheduler,
                           vk::BufferUsageFlags usage, u64 size,
-                          BufferType type = BufferType::Stream);
+                          BufferType type = BufferType::Stream, u64 minimum = 0);
     ~StreamBuffer();
 
     /**
@@ -42,7 +43,11 @@ public:
 
     /// A download buffer's: makes what the GPU wrote at [offset, offset + size) visible to the
     /// processor. Called once the GPU is done writing it; nothing to do in coherent memory.
-    void Invalidate(u32 offset, u32 size);
+    void Invalidate(u32 offset, u32 size, const u8* address);
+
+    u64 Capacity() const noexcept { return stream_buffer_size; }
+    u64 UsableBytes() const noexcept;
+
 
     vk::Buffer Handle() const noexcept {
         return buffer;
@@ -55,7 +60,9 @@ private:
     };
 
     /// Creates Vulkan buffer handles committing the required the required memory.
-    void CreateBuffers(u64 prefered_size);
+    void CreateBuffers(u64 preferred_size, u64 minimum);
+    void GrowTransfer(u32 required);
+    void ReleaseReadbacks();
 
     /// Increases the amount of watches available.
     void ReserveWatches(std::vector<Watch>& watches, std::size_t grow_size);
@@ -77,6 +84,9 @@ private:
 
     u32 offset{};       ///< Buffer iterator.
     u32 mapped_size{};  ///< Size reserved for the current copy.
+    // Late readbacks can reference the old mapping until decoded by the CPU.
+    std::unique_ptr<StreamBuffer> prior_download;
+    u64 pending_downloads{};
     bool is_coherent{}; ///< True if the buffer is coherent
 
     std::vector<Watch> current_watches;           ///< Watches recorded in the current iteration.
