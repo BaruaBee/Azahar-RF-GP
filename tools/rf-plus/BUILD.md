@@ -1,6 +1,6 @@
 # Android 构建与更新
 
-请先选择 main（Compat2）或 performance（性能实验版）并初始化子模块。[baseline.json](baseline.json) 记录了固定的上游版本、依赖 APK 摘要和构建版本名。使用 Windows PowerShell 7，在仓库根目录执行以下命令。构建目录放在仓库外。
+请先选择 main（Compat2）或 performance（Azahar-RF-GP 优化版）并初始化子模块。[baseline.json](baseline.json) 记录了固定的上游版本、依赖 APK 摘要和构建版本名。使用 Windows PowerShell 7，在仓库根目录执行以下命令。构建目录放在仓库外。
 
 ## 1. 准备环境
 
@@ -77,7 +77,7 @@ Get-FileHash $target -Algorithm SHA256
 
 ## 4. 同步 RF 和维护两个分支
 
-克隆时使用 `git clone --recursive https://github.com/BaruaBee/azahar-rf.git`。进入仓库后，首次配置上游可运行以下命令。已有 `upstream` 时先用 `git remote -v` 检查地址。
+克隆时使用 `git clone --recursive --branch performance https://github.com/BaruaBee/Azahar-RF-GP.git`。进入仓库后，首次配置上游可运行以下命令。已有 `upstream` 时先用 `git remote -v` 检查地址。
 
 ```powershell
 git remote add upstream https://github.com/rfandango/azahar-rf.git
@@ -102,6 +102,6 @@ git status --short
 
 逐项检查冲突，特别是 Plus 文件加载、Android 设置、绘制规则和子模块。完成合并后，更新 `tools/rf-plus/baseline.json` 和 `src/android/app/build.gradle.kts`，同步子模块并重建。上游没有新提交时无需合并。也可用 `pwsh -File tools/rf-plus/check-update.ps1` 只读检查 RF 是否有更新。
 
-验证通过后把同步分支合入 `main`，并将 `upstream-rf` 快进到相应的 RF 原始提交。再从 `performance` 合并已验证的 `main`，保留实验版的版本名和设置，独立执行回归测试与实机验证。请勿把未验证的整条实验分支合回 `main`。
+验证通过后把同步分支合入 `main`，并将 `upstream-rf` 快进到相应的 RF 原始提交。再从 `performance` 合并已验证的 `main`，保留 GP的版本名和设置，独立执行回归测试与实机验证。请勿把未验证的整个 GP 分支合回 `main`。
 
 正式下载以仓库首页列出的发行页为准。更新时保持包名、签名和版本号兼容，并分别记录每个版本对应的提交和 APK 摘要。应用内更新器仍指向 RF 上游。
