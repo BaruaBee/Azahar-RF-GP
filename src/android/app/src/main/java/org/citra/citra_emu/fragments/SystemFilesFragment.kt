@@ -49,7 +49,9 @@ import org.citra.citra_emu.databinding.FragmentSystemFilesBinding
 import org.citra.citra_emu.features.settings.SettingKeys
 import org.citra.citra_emu.features.settings.model.CitraSettings
 import org.citra.citra_emu.model.Game
+import org.citra.citra_emu.utils.CiaQueue
 import org.citra.citra_emu.utils.SystemSaveGame
+import org.citra.citra_emu.utils.ciaText
 import org.citra.citra_emu.viewmodel.GamesViewModel
 import org.citra.citra_emu.viewmodel.HomeViewModel
 
@@ -340,10 +342,23 @@ class SystemFilesFragment : Fragment() {
                                     )
 
                                     CoroutineScope(Dispatchers.IO).launch {
-                                        NativeLibrary.uninstallSystemFiles(buttonO3ds.isChecked)
+                                        val app = CitraApplication.appContext
+                                        val allowed = CiaQueue.exclusive {
+                                            if (!NativeLibrary.recoverCia(CiaQueue.journal(app)))
+                                                return@exclusive false
+                                            NativeLibrary.uninstallSystemFiles(buttonO3ds.isChecked)
+                                            true
+                                        }
                                         withContext(Dispatchers.Main) {
                                             setupStateCached = null
                                             progressDialog2?.dismiss()
+                                            if (!allowed) {
+                                                android.widget.Toast.makeText(app, app.ciaText(
+                                                    "请在游戏、安装与恢复结束后重试。",
+                                                    "Finish games, installs and recovery first."
+                                                ), android.widget.Toast.LENGTH_LONG).show()
+                                                return@withContext
+                                            }
                                             val action =
                                                 HomeNavigationDirections
                                                     .actionGlobalEmulationActivity(
@@ -440,11 +455,19 @@ class PlusSystemDownload : ViewModel() {
         if (state.value.active || titles.isEmpty()) return
         stopRequested = false
         state.value = PlusDownloadState(true, 0, titles.size)
+        val app = CitraApplication.appContext
+        val journal = CiaQueue.journal(app)
         viewModelScope.launch(Dispatchers.IO) {
             for ((index, title) in titles.withIndex()) {
                 ensureActive()
                 if (stopRequested) break
-                val result = NativeLibrary.downloadTitleFromNus(title)
+                var result = NativeLibrary.InstallStatus.ErrorAborted
+                CiaQueue.exclusive {
+                    if (journal != CiaQueue.journal(app) || !NativeLibrary.recoverCia(journal))
+                        return@exclusive false
+                    result = NativeLibrary.downloadTitleFromNus(title)
+                    true
+                }
                 if (result != NativeLibrary.InstallStatus.Success) {
                     state.value = PlusDownloadState(false, index, titles.size, title, result.name)
                     return@launch

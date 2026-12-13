@@ -25,6 +25,13 @@ class CitraDirectoryHelper(
         callback: SetupCallback? = null,
         buttonState: () -> Unit
     ) {
+        if (CiaQueue.directoryLock.readLockCount > 0) {
+            android.widget.Toast.makeText(fragmentActivity, fragmentActivity.ciaText(
+                "请先退出游戏并等待安装结束后再更换用户目录", "Close games and wait for installation before changing directories."
+            ), android.widget.Toast.LENGTH_LONG).show()
+            buttonState()
+            return
+        }
         val citraDirectoryDialog = CitraDirectoryDialogFragment.newInstance(
             fragmentActivity,
             result.toString(),
@@ -42,8 +49,15 @@ class CitraDirectoryHelper(
                     takeFlags
                 )
                 if (!moveData || previous.toString().isEmpty()) {
-                    initializeCitraDirectory(path)
+                    val changed = initializeCitraDirectory(path)
                     buttonState()
+                    if (!changed) {
+                        android.widget.Toast.makeText(fragmentActivity, fragmentActivity.ciaText(
+                            "未切换目录，请检查权限并等待安装结束。",
+                            "Directory not changed. Check access and wait for installation."
+                        ), android.widget.Toast.LENGTH_LONG).show()
+                        return@Listener
+                    }
                     val viewModel = ViewModelProvider(fragmentActivity)[HomeViewModel::class.java]
                     viewModel.setUserDir(fragmentActivity, path.path!!)
                     viewModel.setPickingUserDir(false)
@@ -70,10 +84,19 @@ class CitraDirectoryHelper(
     }
 
     companion object {
-        fun initializeCitraDirectory(path: Uri) {
+        fun initializeCitraDirectory(path: Uri): Boolean = CiaQueue.exclusive {
+            val previous = PermissionsHandler.citraDirectory
             PermissionsHandler.setCitraDirectory(path.toString())
             DirectoryInitialization.resetCitraDirectoryState()
             DirectoryInitialization.start()
+            if (DirectoryInitialization.areCitraDirectoriesReady()) {
+                true
+            } else {
+                PermissionsHandler.setCitraDirectory(previous.toString())
+                DirectoryInitialization.resetCitraDirectoryState()
+                DirectoryInitialization.start()
+                false
+            }
         }
     }
 }

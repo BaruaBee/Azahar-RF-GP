@@ -1,0 +1,10 @@
+RF Plus Chinese shared font
+base.bcfnt contains resized glyphs from the existing open source Citra standard font
+in externals/open_source_archives (B3n30/citra_system_archives, commit 0baa5f5773432f04e3e671859780ded965c4248c).
+The Han texture cells are blank and filled at runtime from supplement.a4.
+
+supplement.a4 contains 11,450 rasterized glyphs derived from Noto Sans SC at weight 400.
+Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'
+Distributed under the SIL Open Font License 1.1. See OFL.txt.
+Source: https://github.com/google/fonts/tree/main/ofl/notosanssc
+See tools/font1/generate.py for the generator.

@@ -382,14 +382,16 @@ void LetBuilderGo([[maybe_unused]] int builder) {
 }
 
 bool GraphicsPipeline::TryBuild(bool wait_built, bool for_draw) {
+#ifdef CITRA_ENABLE_TRACE_MARKERS
     if (for_draw) {
-        if (first_asked == ShaderTiming::Clock::time_point{}) {
-            first_asked = ShaderTiming::Clock::now();
+        if (first_asked.load(std::memory_order_relaxed) == ShaderTiming::Clock::time_point{}) {
+            first_asked.store(ShaderTiming::Clock::now(), std::memory_order_relaxed);
         }
         if (!wait_built) {
             draws_left_out.fetch_add(1, std::memory_order_relaxed);
         }
     }
+#endif
 
     // The pipeline is currently being compiled. We can either wait for it
     // or skip the draw.
@@ -419,13 +421,16 @@ bool GraphicsPipeline::TryBuild(bool wait_built, bool for_draw) {
 
     // Ask the driver if it can give us the pipeline quickly.
     if (!shaders_pending && instance.IsPipelineCreationCacheControlSupported()) {
-        [[maybe_unused]] const auto probe_start = ShaderTiming::Clock::now();
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+        const auto probe_start = ShaderTiming::Clock::now();
+#endif
         const bool found = Build(true);
         if (for_draw) {
             LOG_SHADER_TIMING("Pipeline probe: {} in {:.2f} ms on the emulation thread, {:.1f} ms "
                               "after the first draw, {} draws left out before",
                               found ? "found" : "not found", ShaderTiming::MsSince(probe_start),
-                              ShaderTiming::MsBetween(first_asked, probe_start),
+                              ShaderTiming::MsBetween(
+                                  first_asked.load(std::memory_order_relaxed), probe_start),
                               draws_left_out.load(std::memory_order_relaxed) -
                                   (wait_built ? 0 : 1));
         }
@@ -435,7 +440,9 @@ bool GraphicsPipeline::TryBuild(bool wait_built, bool for_draw) {
     }
 
     // Fallback to (a)synchronous compilation
+#ifdef CITRA_ENABLE_TRACE_MARKERS
     queued = ShaderTiming::Clock::now();
+#endif
     // A draw that waits has the render thread stand still until this is built, and when the
     // scene has just changed the workers have dozens of other pipelines on their lists and
     // each of them is in the middle of one: such a build goes to workers kept for it, and
@@ -483,8 +490,10 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
     if (!fail_on_compile_required) {
         CITRA_TRACE_COUNT(PipelineBuilds);
     }
-    [[maybe_unused]] const auto build_start = ShaderTiming::Clock::now();
-    [[maybe_unused]] double shader_wait_ms = 0.0;
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+    const auto build_start = ShaderTiming::Clock::now();
+    double shader_wait_ms = 0.0;
+#endif
     if (!fail_on_compile_required && !optimize) {
         // (For a draw that comes to wait for this build: BuildNowOrWait)
         builder.store(BuilderId(), std::memory_order_relaxed);
@@ -677,15 +686,29 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
 
         if (!shader->IsDone()) {
             CITRA_TRACE_SCOPE("Vulkan::WaitShader");
+#ifdef CITRA_ENABLE_TRACE_MARKERS
             const auto wait_start = ShaderTiming::Clock::now();
+#endif
             // A shader that no worker has begun on is compiled here, not waited for behind
             // what the workers have before it; one a held-back worker is at has that worker
             // let go, where this build is one that a draw waits for
             if (!shader->CompileIfUnclaimed()) {
                 LetBuilderGo(shader->builder.load(std::memory_order_relaxed));
-                shader->WaitDone();
+                // Overlap a pending vertex build with this pipeline's queued fragment
+                // work. Only the winner of the normal shader claim may compile it.
+                if (i == 0 && !fail_on_compile_required && !optimize && !shader->IsDone()) {
+                    Shader* fragment = stages[1];
+                    if (fragment && !fragment->IsDone()) {
+                        fragment->CompileIfUnclaimed();
+                    }
+                }
+                if (!shader->IsDone()) {
+                    shader->WaitDone();
+                }
             }
+#ifdef CITRA_ENABLE_TRACE_MARKERS
             shader_wait_ms += ShaderTiming::MsSince(wait_start);
+#endif
         }
         shader_stages[shader_count++] = vk::PipelineShaderStageCreateInfo{
             .stage = MakeShaderStage(i),
@@ -997,9 +1020,10 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
         return true;
     }
 
+#ifdef CITRA_ENABLE_TRACE_MARKERS
     if (!fail_on_compile_required) {
         // Pipelines of the disk cache are built before any draw asks for them
-        [[maybe_unused]] const bool asked = first_asked != ShaderTiming::Clock::time_point{};
+        const auto asked = first_asked.load(std::memory_order_relaxed);
         LOG_SHADER_TIMING(
             "Pipeline built: driver {:.1f} ms, shaders awaited {:.1f} ms, {} on core {}, queued "
             "{:.1f} ms before, first draw {:.1f} ms before, {} draws left out, stages {}, driver "
@@ -1007,7 +1031,8 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
             ShaderTiming::MsSince(create_start), shader_wait_ms,
             for_waiting_draw ? "by the waiting draw" : "by a worker", ShaderTiming::CurrentCore(),
             ShaderTiming::MsBetween(queued, build_start),
-            asked ? ShaderTiming::MsBetween(first_asked, build_start) : -1.0,
+            asked != ShaderTiming::Clock::time_point{} ? ShaderTiming::MsBetween(asked, build_start)
+                                                      : -1.0,
             draws_left_out.load(std::memory_order_relaxed), shader_count,
             whole_feedback.duration / 1e6, stage_feedbacks[0].duration / 1e6,
             stage_feedbacks[1].duration / 1e6, stage_feedbacks[2].duration / 1e6,
@@ -1015,6 +1040,7 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
             : found_whole ? " (found whole)"
                           : "");
     }
+#endif
 
     MarkDone();
     // (Not one with the stand-in fragment shader: it is drawn with for a few frames, and the

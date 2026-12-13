@@ -59,6 +59,8 @@ import org.citra.citra_emu.features.settings.utils.SettingsFile
 import org.citra.citra_emu.fragments.IndeterminateProgressDialogFragment
 import org.citra.citra_emu.model.Game
 import org.citra.citra_emu.utils.BuildUtil
+import org.citra.citra_emu.utils.CiaQueue
+import org.citra.citra_emu.utils.ciaText
 import org.citra.citra_emu.utils.BundledMods
 import org.citra.citra_emu.utils.FileUtil
 import org.citra.citra_emu.utils.GameIconUtils
@@ -411,24 +413,27 @@ class GameAdapter(
 
         popup.setOnMenuItemClickListener { menuItem ->
             val uninstallAction: () -> Unit = {
-                when (menuItem.itemId) {
-                    R.id.game_context_uninstall -> NativeLibrary.uninstallTitle(
-                        titleId,
-                        game.mediaType
-                    )
-
-                    R.id.game_context_uninstall_dlc -> NativeLibrary.uninstallTitle(
-                        dlcTitleId,
-                        Game.MediaType.SDMC
-                    )
-
-                    R.id.game_context_uninstall_updates -> NativeLibrary.uninstallTitle(
-                        updateTitleId,
-                        Game.MediaType.SDMC
-                    )
+                val removed = CiaQueue.exclusive {
+                    when (menuItem.itemId) {
+                        R.id.game_context_uninstall ->
+                            NativeLibrary.uninstallTitle(titleId, game.mediaType)
+                        R.id.game_context_uninstall_dlc ->
+                            NativeLibrary.uninstallTitle(dlcTitleId, Game.MediaType.SDMC)
+                        R.id.game_context_uninstall_updates ->
+                            NativeLibrary.uninstallTitle(updateTitleId, Game.MediaType.SDMC)
+                        else -> false
+                    }
                 }
-                ViewModelProvider(activity)[GamesViewModel::class.java].reloadGames(true)
-                bottomSheetDialog.dismiss()
+                activity.runOnUiThread {
+                    if (!removed) {
+                        Toast.makeText(activity, activity.ciaText(
+                            "卸载未完成。请先结束游戏、安装或目录迁移，检查恢复提示和存储权限。",
+                            "Uninstall failed. Close games, finish installs or migration, and check recovery and storage."
+                        ), Toast.LENGTH_LONG).show()
+                    }
+                    ViewModelProvider(activity)[GamesViewModel::class.java].reloadGames(true)
+                    if (removed) bottomSheetDialog.dismiss()
+                }
             }
 
             if (menuItem.itemId in
@@ -766,13 +771,17 @@ class GameAdapter(
                     progToast.show()
 
                     activity.lifecycleScope.launch(Dispatchers.IO) {
-                        NativeLibrary.deleteVulkanShaderCache(game.titleId)
+                        val cleared = CiaQueue.exclusive {
+                            NativeLibrary.deleteVulkanShaderCache(game.titleId)
+                        }
 
                         activity.runOnUiThread {
                             progToast.cancel()
                             Toast.makeText(
                                 CitraApplication.appContext,
-                                R.string.shader_cache_deleted,
+                                if (cleared) activity.getString(R.string.shader_cache_deleted)
+                                else activity.ciaText("缓存未清理完成，请退出游戏并等待安装或迁移结束后重试",
+                                    "Cache not fully cleared. Close games and finish installation or migration first."),
                                 Toast.LENGTH_SHORT
                             ).show()
                         }

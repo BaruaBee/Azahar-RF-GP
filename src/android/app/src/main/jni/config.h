@@ -10,6 +10,10 @@
 #include <string>
 #include "common/settings.h"
 
+namespace Service::APT::FontOverride {
+struct Choice;
+}
+
 class INIReader;
 
 class Config {
@@ -31,6 +35,8 @@ public:
     // Load a per-game config overlay by title id. Does not create files.
     void LoadPerGameConfig(u64 title_id);
     void ApplyDrawSettings();
+    Service::APT::FontOverride::Choice SharedFontSource();
+    static Service::APT::FontOverride::Choice SharedFontForJump(u64 title_id);
 
 private:
     /**

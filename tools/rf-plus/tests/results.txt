@@ -1,3 +1,56 @@
+Installer 2.1 host simulation (Windows x64, MSVC and Kotlin/JVM)
+PASS 20001 directories, cycles, cancel, extensions, grouping, 12 GiB, ordering, versions and conflicts
+PASS simulated foreground attempts, stop cutoff, game pause, receipt deduplication, directory changes, recovery and conflicts
+PASS cancellation, 5 GiB + 21 bytes, short read/write and close error
+PASS success
+PASS cancel
+PASS cancel-at-cutoff
+PASS sync-error
+PASS fail-1
+PASS fail-2
+PASS fail-3
+PASS fail-4
+PASS fail-5
+PASS fail-6
+PASS fail-7
+PASS fail-8
+PASS exit-1
+PASS exit-2
+PASS exit-3
+PASS exit-4
+PASS exit-5
+PASS exit-6
+PASS exit-7
+PASS exit-8
+PASS mixed-1
+PASS mixed-2
+PASS mixed-3
+PASS mixed-4
+PASS mixed-5
+PASS mixed-6
+PASS mixed-7
+PASS mixed-8
+PASS mixed-9
+PASS partial
+PASS staging
+PASS exit-after-commit
+PASS cleanup-error
+PASS rollback-error
+PASS recovery-interrupt
+PASS recovery-fail
+PASS torn
+PASS orphan
+38 passed; saves and extdata unchanged 06aefa43ad9eb862e15c865011bdf8ad9ea9a77deca79948b5d8b63400ce0c76
+
+Installer 1 + 2 host tests (Kotlin/JVM and MSVC x64)
+PASS 20001 directories, cycles, cancel, extensions, grouping, 12 GiB, ordering, versions and conflicts
+PASS staged install, cancellation, 7 rename failures, orphan protection, 5 GiB + 21 bytes, short read/write and close error
+
+Perf3 host simulation (MSVC x64)
+Frame percentiles, threshold, pause, ring wrap and 5s window OK
+100 concurrent shader rounds, one claim each, overlap and publication OK
+200000 maps: 10667 wraps; records 200000 -> 31724; scheduler.Wait calls 193874 -> 11009; identical completion at every map
+
 Queued test: 513 -> 129 writes, byte-identical, cross-read OK
 3000 torn suffixes recovered
 Short I/O, failed flush, damaged zstd, lone write and >4 MiB boundary passed

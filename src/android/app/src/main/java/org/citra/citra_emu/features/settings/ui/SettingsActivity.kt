@@ -12,14 +12,19 @@ import android.view.ViewGroup.MarginLayoutParams
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
+import androidx.lifecycle.lifecycleScope
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.R
 import org.citra.citra_emu.databinding.ActivitySettingsBinding
@@ -30,6 +35,7 @@ import org.citra.citra_emu.features.settings.utils.SettingsFile
 import org.citra.citra_emu.utils.BundledMods
 import org.citra.citra_emu.utils.InsetsHelper
 import org.citra.citra_emu.utils.RefreshRateUtil
+import org.citra.citra_emu.utils.SharedFont
 import org.citra.citra_emu.utils.SystemSaveGame
 import org.citra.citra_emu.utils.ThemeUtil
 
@@ -39,6 +45,24 @@ class SettingsActivity :
     private lateinit var binding: ActivitySettingsBinding
     val settingsViewModel: SettingsViewModel by viewModels()
     private val presenter by lazy { SettingsActivityPresenter(this, settingsViewModel) }
+
+    private val fontPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            lifecycleScope.launch {
+                val success = withContext(Dispatchers.IO) {
+                    SharedFont.importFile(applicationContext, uri)
+                }
+                showToastMessage(
+                    getString(if (success) R.string.shared_font_ready else R.string.shared_font_failed),
+                    true
+                )
+            }
+        }
+    }
+
+    fun pickSharedFont() {
+        fontPicker.launch(arrayOf("*/*"))
+    }
 
     // the activity will work with the fresh Settings() object created and stored in the viewmodel
     override val editingSettings: CitraSettings get() = settingsViewModel.editingSettings

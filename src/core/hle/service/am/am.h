@@ -184,6 +184,7 @@ private:
 };
 
 class CIAFile;
+class InstallTransaction;
 class Module;
 void AuthorizeCIAFileDecryption(CIAFile* cia_file, Kernel::HLERequestContext& ctx);
 
@@ -216,7 +217,8 @@ public:
     /// Parses and saves a TMD, and creates the folders and paths for its contents.
     static PreparedTitleMetadata PrepareTitleMetadata(Service::FS::MediaType media_type,
                                                       bool is_update, std::span<const u8> tmd_data,
-                                                      std::size_t offset, bool do_signature_checks);
+                                                      std::size_t offset, bool do_signature_checks,
+                                                      InstallTransaction* transaction = nullptr);
 
     /// Creates the folders and paths for the contents of an already installed TMD.
     static PreparedTitleMetadata PrepareAdditionalContent(Service::FS::MediaType media_type,
@@ -227,6 +229,9 @@ public:
     explicit CIAFile(Core::System& system_, Service::FS::MediaType media_type,
                      bool from_cdn = false);
     ~CIAFile();
+    void StageInstall(InstallTransaction& batch) {
+        transaction = &batch;
+    }
 
     ResultVal<std::size_t> Read(u64 offset, std::size_t length, u8* buffer) const override;
     InstallResult WriteTicket();
@@ -299,7 +304,9 @@ private:
     bool do_signature_checks = false;
 
     bool is_done = false;
+    InstallTransaction* transaction = nullptr;
     bool is_closed = false;
+    bool check_replacement = false;
     bool is_cancel = false;
     bool is_additional_content = false;
     bool verification_failed = false;
@@ -479,8 +486,18 @@ private:
  * @returns bool whether the install was successful
  */
 InstallStatus InstallFromNus(u64 title_id, int version = -1);
+struct InstallControl {
+    std::string expected;
+    std::function<bool(u64, u64)> progress;
+    std::string journal;
+    std::string token;
+    std::function<bool()> enter_commit;
+    std::function<void(const char*)> error;
+};
+std::string InspectCIA(const std::string& path);
 InstallStatus InstallCIA(const std::string& path,
-                         std::function<ProgressCallback>&& update_callback = nullptr);
+                         std::function<ProgressCallback>&& update_callback = nullptr,
+                         const InstallControl* control = nullptr);
 
 /**
  * Checks if the provided path is a valid CIA file

@@ -32,10 +32,6 @@ import androidx.navigation.NavController
 import androidx.navigation.fragment.NavHostFragment
 import androidx.navigation.ui.setupWithNavController
 import androidx.preference.PreferenceManager
-import androidx.work.Data
-import androidx.work.ExistingWorkPolicy
-import androidx.work.OneTimeWorkRequest
-import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.navigation.NavigationBarView
@@ -45,7 +41,6 @@ import kotlinx.coroutines.launch
 import org.citra.citra_emu.BuildConfig
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.R
-import org.citra.citra_emu.contracts.OpenFileResultContract
 import org.citra.citra_emu.databinding.ActivityMainBinding
 import org.citra.citra_emu.dialogs.NetPlayDialog
 import org.citra.citra_emu.features.input.GamepadHelper
@@ -57,11 +52,11 @@ import org.citra.citra_emu.fragments.GrantMissingLanPermissionFragment
 import org.citra.citra_emu.fragments.SelectUserDirectoryDialogFragment
 import org.citra.citra_emu.fragments.UpdateUserDirectoryDialogFragment
 import org.citra.citra_emu.utils.BuildUtil
-import org.citra.citra_emu.utils.CiaInstallWorker
+import org.citra.citra_emu.utils.CiaInstallerActivity
+import org.citra.citra_emu.utils.CiaQueue
 import org.citra.citra_emu.utils.CitraDirectoryHelper
 import org.citra.citra_emu.utils.CitraDirectoryUtils
 import org.citra.citra_emu.utils.DirectoryInitialization
-import org.citra.citra_emu.utils.FileBrowserHelper
 import org.citra.citra_emu.utils.InsetsHelper
 import org.citra.citra_emu.utils.PermissionsHandler
 import org.citra.citra_emu.utils.RefreshRateUtil
@@ -214,8 +209,24 @@ class MainActivity :
         super.onSaveInstanceState(outState)
     }
 
+    private var observingInstalls = false
+
     override fun onResume() {
         checkUserPermissions()
+        if (!observingInstalls) {
+            observingInstalls = true
+            WorkManager.getInstance(this).getWorkInfosForUniqueWorkLiveData(CiaQueue.WORK)
+                .observe(this) { jobs ->
+                    val prefs = CiaQueue.prefs(this)
+                    val revision = prefs.getString("libraryRevision", null)
+                    if (jobs.none { !it.state.isFinished } && revision != null &&
+                        revision != prefs.getString("refreshed", null)
+                    ) {
+                        gamesViewModel.reloadGames(true)
+                        prefs.edit().putString("refreshed", revision).apply()
+                    }
+                }
+        }
 
         ThemeUtil.setCorrectTheme(this)
         super.onResume()
@@ -456,33 +467,8 @@ class MainActivity :
     val openCitraDirectory = createOpenCitraDirectoryLauncher(permissionsLost = false)
     val openCitraDirectoryLostPermission = createOpenCitraDirectoryLauncher(permissionsLost = true)
 
-    val ciaFileInstaller = registerForActivityResult(
-        OpenFileResultContract()
-    ) { result: Intent? ->
-        if (result == null) {
-            return@registerForActivityResult
-        }
-
-        val selectedFiles =
-            FileBrowserHelper.getSelectedFiles(result, applicationContext, listOf("cia", "zcia"))
-        if (selectedFiles == null) {
-            Toast.makeText(applicationContext, R.string.cia_file_not_found, Toast.LENGTH_LONG)
-                .show()
-            return@registerForActivityResult
-        }
-
-        val workManager = WorkManager.getInstance(applicationContext)
-        workManager.enqueueUniqueWork(
-            "installCiaWork",
-            ExistingWorkPolicy.APPEND_OR_REPLACE,
-            OneTimeWorkRequest.Builder(CiaInstallWorker::class.java)
-                .setInputData(
-                    Data.Builder().putStringArray("CIA_FILES", selectedFiles)
-                        .build()
-                )
-                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-                .build()
-        )
+    fun showCiaInstaller() {
+        startActivity(Intent(this, CiaInstallerActivity::class.java))
     }
 
     val setupOpenCitraDirectory = registerForActivityResult(

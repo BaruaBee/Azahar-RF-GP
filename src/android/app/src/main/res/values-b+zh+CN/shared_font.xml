@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shared_font_source">共享字体</string>
+    <string name="shared_font_desc">全局设置优先使用原机字库，韩区沿用系统字体。汉化游戏缺字时，可在单款游戏设置中指定内置中文。重启游戏生效。</string>
+    <string-array name="shared_font_choices">
+        <item>系统默认</item>
+        <item>内置中文</item>
+        <item>已导入的字体</item>
+    </string-array>
+    <string name="import_shared_font">导入 shared_font.bin</string>
+    <string name="import_shared_font_desc">支持 3DS 共享字体转储和未压缩的 BCFNT。导入会替换所有游戏共用的导入副本，保留原系统字体。</string>
+    <string name="shared_font_ready">导入成功。请选择「已导入的字体」并重启游戏。</string>
+    <string name="shared_font_failed">导入失败，请检查字体格式、大小和存储权限。</string>
+</resources>

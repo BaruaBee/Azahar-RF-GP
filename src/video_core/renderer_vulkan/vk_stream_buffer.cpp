@@ -99,7 +99,7 @@ u32 GetMemoryType(const vk::PhysicalDeviceMemoryProperties& properties, BufferTy
                     BufferTypeName(type));
 }
 
-constexpr u64 WATCHES_INITIAL_RESERVE = 0x4000;
+constexpr u64 WATCHES_INITIAL_RESERVE = 0x1000;
 constexpr u64 WATCHES_RESERVE_CHUNK = 0x1000;
 
 } // Anonymous namespace
@@ -172,13 +172,21 @@ void StreamBuffer::Commit(u32 size) {
 
     offset += size;
 
+    // Between wraps the offsets grow monotonically. All writes in one submission
+    // retire together, so keep just its final bound. Map resets the cursor on wrap.
+    const u64 tick = scheduler.CurrentTick();
+    if (current_watch_cursor && current_watches[current_watch_cursor - 1].tick == tick) {
+        current_watches[current_watch_cursor - 1].upper_bound = offset;
+        return;
+    }
+
     if (current_watch_cursor + 1 >= current_watches.size()) {
         // Ensure that there are enough watches.
         ReserveWatches(current_watches, WATCHES_RESERVE_CHUNK);
     }
     auto& watch = current_watches[current_watch_cursor++];
     watch.upper_bound = offset;
-    watch.tick = scheduler.CurrentTick();
+    watch.tick = tick;
 }
 
 void StreamBuffer::Invalidate(u32 at, u32 size) {
@@ -298,11 +306,16 @@ void StreamBuffer::WaitPendingOperations(u64 requested_upper_bound) {
     if (!invalidation_mark) {
         return;
     }
+    // Each later tick on the same scheduler covers every earlier submission.
+    u64 required_tick = 0;
     while (requested_upper_bound > wait_bound && wait_cursor < *invalidation_mark) {
         auto& watch = previous_watches[wait_cursor];
         wait_bound = watch.upper_bound;
-        scheduler.Wait(watch.tick);
+        required_tick = watch.tick;
         ++wait_cursor;
+    }
+    if (required_tick && !scheduler.IsFree(required_tick)) {
+        scheduler.Wait(required_tick);
     }
 }
 

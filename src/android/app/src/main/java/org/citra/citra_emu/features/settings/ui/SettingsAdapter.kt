@@ -42,6 +42,7 @@ import org.citra.citra_emu.databinding.ListItemSettingsHeaderBinding
 import org.citra.citra_emu.features.settings.model.AbstractSetting
 import org.citra.citra_emu.features.settings.model.FloatSetting
 import org.citra.citra_emu.features.settings.model.InputMappingSetting
+import org.citra.citra_emu.features.settings.model.IntSetting
 import org.citra.citra_emu.features.settings.model.view.DateTimeSetting
 import org.citra.citra_emu.features.settings.model.view.InputBindingSetting
 import org.citra.citra_emu.features.settings.model.view.MultiChoiceSetting
@@ -470,7 +471,10 @@ class SettingsAdapter(val fragmentView: SettingsFragmentView, val context: Conte
                 val scSetting = clickedItem as? SingleChoiceSetting
                 scSetting?.let {
                     val value = getValueForSingleChoiceSelection(it, which)
-                    if (it.selectedValue != value) {
+                    // Explicitly selecting the inherited font can override a native archive.
+                    val pinFont = it.setting == IntSetting.SHARED_FONT_SOURCE &&
+                        it.settings.isPerApp() && !it.settings.hasOverride(IntSetting.SHARED_FONT_SOURCE)
+                    if (it.selectedValue != value || pinFont) {
                         fragmentView?.onSettingChanged()
                     }
                     it.setSelectedValue(value)

@@ -44,6 +44,16 @@ import org.citra.citra_emu.viewmodel.CompressProgressDialogViewModel
  * with the native side of the Citra code.
  */
 object NativeLibrary {
+    external fun validateSharedFont(bytes: ByteArray): Boolean
+
+    @Keep
+    @JvmStatic
+    fun readSharedFont(imported: Boolean): ByteArray? =
+        org.citra.citra_emu.utils.SharedFont.read(CitraApplication.appContext, imported)
+
+    external fun recoverCia(journal: String): Boolean
+    external fun inspectCia(path: String): String
+
     /**
      * Default touchscreen device
      */
@@ -312,7 +322,7 @@ object NativeLibrary {
 
     external fun nativeFileExists(path: String): Boolean
 
-    external fun deleteVulkanShaderCache(titleId: Long)
+    external fun deleteVulkanShaderCache(titleId: Long): Boolean
 
     external fun addDefaultSetting(key: String, value: String)
 

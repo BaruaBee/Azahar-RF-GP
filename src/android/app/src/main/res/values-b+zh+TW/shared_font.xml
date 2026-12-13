@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shared_font_source">共用字型</string>
+    <string name="shared_font_desc">全域設定優先使用原機字庫，韓區沿用系統字型。漢化遊戲缺字時，可在個別遊戲設定中指定內建中文。重新啟動遊戲後生效。</string>
+    <string-array name="shared_font_choices">
+        <item>系統預設</item>
+        <item>內建中文</item>
+        <item>已匯入的字型</item>
+    </string-array>
+    <string name="import_shared_font">匯入 shared_font.bin</string>
+    <string name="import_shared_font_desc">支援 3DS 共用字型和未壓縮的 BCFNT。會取代所有遊戲共用的匯入副本，保留原系統字型。</string>
+    <string name="shared_font_ready">匯入成功。請選擇「已匯入的字型」並重新啟動遊戲。</string>
+    <string name="shared_font_failed">匯入失敗，請檢查字型格式、大小和儲存權限。</string>
+</resources>

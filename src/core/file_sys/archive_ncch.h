@@ -52,6 +52,8 @@ public:
 
     ResultVal<std::unique_ptr<FileBackend>> OpenFile(const Path& path, const Mode& mode,
                                                      u32 attributes) override;
+    ResultVal<std::unique_ptr<FileBackend>> OpenFileWithSource(
+        const Path& path, const Mode& mode, u32 attributes, bool& used_replacement);
     Result DeleteFile(const Path& path) const override;
     Result RenameFile(const Path& src_path, const Path& dest_path) const override;
     Result DeleteDirectory(const Path& path) const override;

@@ -16,8 +16,8 @@
     <string name="home_search">Search</string>
     <string name="home_games">Applications</string>
     <string name="settings_description">Configure emulator settings</string>
-    <string name="install_game_content">Install CIA file</string>
-    <string name="install_game_content_description">Install applications, updates or DLC</string>
+    <string name="install_game_content">CIA installer</string>
+    <string name="install_game_content_description">Choose files, scan folders or manage installations</string>
     <string name="share_log">Share Log</string>
     <string name="share_log_description">Share Azahar\'s log file to debug issues</string>
     <string name="gpu_driver_manager">GPU Driver Manager</string>
@@ -28,7 +28,7 @@
     <string name="custom_driver_not_supported_description">Custom driver loading isn\'t currently supported for this device.\nCheck this option again in the future to see if support was added!</string>
     <string name="custom_driver_non_adreno_warning">Non Adreno GPU detected</string>
     <string name="custom_driver_non_adreno_warning_description">Most custom drivers are built for Qualcomm Adreno GPUs, only install a driver made for your GPU. If a driver fails to load, Azahar will fall back to the system driver. If applications crash, select \"System GPU driver\".</string>
-    <string name="share_log_not_found">No log file found</string>
+    <string name="share_log_not_found">Could not export a readable, non-empty log. Run a game and try again.</string>
     <string name="select_games_folder">Applications Folders</string>
     <string name="select_games_folder_description">Allow Azahar to populate the application list</string>
     <string name="games_folders_message">Azahar lists the applications in these folders. Removing a folder from the list deletes nothing.</string>

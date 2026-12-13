@@ -29,17 +29,18 @@ public:
     AsyncHandle(bool is_done_ = false) : is_done{is_done_} {}
 
     [[nodiscard]] bool IsDone() noexcept {
-        return is_done.load(std::memory_order::relaxed);
+        return is_done.load(std::memory_order_acquire);
     }
 
     void WaitDone() noexcept {
         std::unique_lock lock{mutex};
-        condvar.wait(lock, [this] { return is_done.load(std::memory_order::relaxed); });
+        condvar.wait(lock, [this] { return is_done.load(std::memory_order_acquire); });
     }
 
     void MarkDone(bool done = true) noexcept {
         std::scoped_lock lock{mutex};
-        is_done = done;
+        // Publish the module or pipeline to callers taking the lock-free IsDone path.
+        is_done.store(done, std::memory_order_release);
         condvar.notify_all();
     }
 
@@ -470,11 +471,13 @@ private:
     /// The thread that builds it (BuilderId), for LetBuilderGo
     std::atomic<int> builder{0};
 
+#ifdef CITRA_ENABLE_TRACE_MARKERS
     /// For the log of what it took to get the pipeline, in profiling builds: when the first
     /// draw asked for it, when its build was queued, and the draws left out in between
-    std::chrono::steady_clock::time_point first_asked{};
+    std::atomic<std::chrono::steady_clock::time_point> first_asked{};
     std::chrono::steady_clock::time_point queued{};
     std::atomic<u32> draws_left_out{};
+#endif
 };
 
 } // namespace Vulkan

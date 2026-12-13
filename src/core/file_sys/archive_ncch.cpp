@@ -73,7 +73,13 @@ Path MakeNCCHFilePath(NCCHFileOpenType open_type, u32 content_index, NCCHFilePat
 
 ResultVal<std::unique_ptr<FileBackend>> NCCHArchive::OpenFile(const Path& path, const Mode& mode,
                                                               u32 attributes) {
+    bool used_replacement;
+    return OpenFileWithSource(path, mode, attributes, used_replacement);
+}
 
+ResultVal<std::unique_ptr<FileBackend>> NCCHArchive::OpenFileWithSource(
+    const Path& path, const Mode& mode, u32 attributes, bool& used_replacement) {
+    used_replacement = false;
     if (path.GetType() != LowPathType::Binary) {
         LOG_ERROR(Service_FS, "Path need to be Binary");
         return ResultInvalidPath;
@@ -207,6 +213,7 @@ ResultVal<std::unique_ptr<FileBackend>> NCCHArchive::OpenFile(const Path& path, 
         }
 
         if (!archive_data.empty()) {
+            used_replacement = true;
             u64 romfs_offset = 0;
             u64 romfs_size = archive_data.size();
             auto delay_generator = std::make_unique<RomFSDelayGenerator>();
@@ -216,6 +223,10 @@ ResultVal<std::unique_ptr<FileBackend>> NCCHArchive::OpenFile(const Path& path, 
         return ResultNotFound;
     }
 
+    if (title_id >= 0x0004009B00014002ULL && title_id <= 0x0004009B00014302ULL &&
+        (title_id & 0xff) == 2) {
+        LOG_INFO(Service_FS, "[Font1] opened NAND font archive {:016X}", title_id);
+    }
     return file_backend;
 }
 

@@ -27,7 +27,10 @@ import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.R
 import org.citra.citra_emu.databinding.DialogCopyDirBinding
 import org.citra.citra_emu.model.SetupCallback
+import org.citra.citra_emu.NativeLibrary
+import org.citra.citra_emu.utils.CiaQueue
 import org.citra.citra_emu.utils.CitraDirectoryHelper
+import org.citra.citra_emu.utils.ciaText
 import org.citra.citra_emu.utils.FileUtil
 import org.citra.citra_emu.utils.PermissionsHandler
 import org.citra.citra_emu.viewmodel.HomeViewModel
@@ -114,36 +117,57 @@ class CopyDirProgressDialogFragment : DialogFragment() {
             }
             viewModel.clearCopyInfo()
             viewModel.copyInProgress = true
+            viewModel.setCopyComplete(false)
 
             activity.lifecycleScope.launch {
-                withContext(Dispatchers.IO) {
-                    FileUtil.copyDir(
-                        previous.toString(),
-                        path.toString(),
-                        object : FileUtil.CopyDirListener {
-                            override fun onSearchProgress(directoryName: String) {
-                                viewModel.onUpdateSearchProgress(
-                                    CitraApplication.appContext.resources,
-                                    directoryName
-                                )
-                            }
+                val copied = withContext(Dispatchers.IO) {
+                    CiaQueue.exclusive {
+                        val destination = CiaQueue.journal(activity, path)
+                        if (listOf(".stage", ".swap", ".done").any { java.io.File(destination + it).exists() } ||
+                            previous != PermissionsHandler.citraDirectory ||
+                            !NativeLibrary.recoverCia(CiaQueue.journal(activity))
+                        ) return@exclusive false
+                        var activated = false
+                        FileUtil.copyDir(
+                            previous.toString(),
+                            path.toString(),
+                            object : FileUtil.CopyDirListener {
+                                override fun onSearchProgress(directoryName: String) {
+                                    viewModel.onUpdateSearchProgress(
+                                        CitraApplication.appContext.resources,
+                                        directoryName
+                                    )
+                                }
 
-                            override fun onCopyProgress(filename: String, progress: Int, max: Int) {
-                                viewModel.onUpdateCopyProgress(
-                                    CitraApplication.appContext.resources,
-                                    filename,
-                                    progress,
-                                    max
-                                )
-                            }
+                                override fun onCopyProgress(filename: String, progress: Int, max: Int) {
+                                    viewModel.onUpdateCopyProgress(
+                                        CitraApplication.appContext.resources,
+                                        filename,
+                                        progress,
+                                        max
+                                    )
+                                }
 
-                            override fun onComplete() {
-                                CitraDirectoryHelper.initializeCitraDirectory(path)
-                                callback?.onStepCompleted(0, false)
-                                viewModel.setCopyComplete(true)
+                                override fun onComplete() {
+                                    activated = CitraDirectoryHelper.initializeCitraDirectory(path)
+                                }
                             }
-                        }
-                    )
+                        )
+                        activated
+                    }
+                }
+                if (copied) {
+                    callback?.onStepCompleted(0, false)
+                    viewModel.setCopyComplete(true)
+                } else {
+                    viewModel.copyInProgress = false
+                    viewModel.setPickingUserDir(false)
+                    val dialog = activity.supportFragmentManager.findFragmentByTag(TAG)
+                    (dialog as? DialogFragment)?.dismissAllowingStateLoss()
+                    Toast.makeText(activity, activity.ciaText(
+                        "迁移未完成，已保留原目录。请检查安装状态、权限和剩余空间。",
+                        "Migration incomplete. Original directory kept. Check installs, access and free space."
+                    ), Toast.LENGTH_LONG).show()
                 }
             }
             return CopyDirProgressDialogFragment()

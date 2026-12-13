@@ -723,6 +723,11 @@ namespace New { struct ShaderDiskCache {class CacheFile; static bool ReplaceCach
         bool SwitchMode(CacheOpMode mode);
 
         bool VerifyReplacement();
+        bool CheckEnd(size_t position, size_t length);
+        void MarkCorrupt() {
+            if (!io_failed && !staging)
+                corrupt = true;
+        }
 
     public:
         bool DropTornTail();
@@ -730,6 +735,7 @@ namespace New { struct ShaderDiskCache {class CacheFile; static bool ReplaceCach
         // The reader or the sole append worker owns these until WaitForRequests.
         // A mode change must never erase evidence of a failed read or write.
         bool io_failed{};
+        bool corrupt{};
         const bool staging{};
         u64 staged_hash{};
         // A view is valid until the next read. CacheEntry owns any retained data.
@@ -956,6 +962,15 @@ bool ShaderDiskCache::CacheFile::Measure() {
     return true;
 }
 
+// The normal loader already walks the entries. Comparing the final offset detects a
+// plausible but incorrect footer count without a second scan of a healthy cache.
+bool ShaderDiskCache::CacheFile::CheckEnd(size_t position, size_t length) {
+    if (position <= file_size && length == file_size - position)
+        return true;
+    MarkCorrupt();
+    return false;
+}
+
 bool ShaderDiskCache::CacheFile::DropTornTail() {
     using Header = CacheEntry::CacheEntryHeader;
     using Footer = CacheEntry::CacheEntryFooter;
@@ -984,6 +999,16 @@ bool ShaderDiskCache::CacheFile::DropTornTail() {
 
     // Only a record crossing the physical EOF or a partial header proves a torn
     // append. A short pread or an inconsistent complete record proves no such thing.
+    // Do not classify a transient short read as corruption. On a contradictory
+    // complete record, confirm the bytes and file size before allowing isolation.
+    const auto confirm = [&](const auto& value, size_t pos) {
+        auto again = value;
+        if (file.ReadAtArray(&again, 1, pos) == sizeof(value) &&
+            std::memcmp(&again, &value, sizeof(value)) == 0 && Measure() && file_size == size) {
+            MarkCorrupt();
+        }
+        return false;
+    };
     size_t good_end = 0;
     size_t count = 0;
     while (size - good_end >= sizeof(Header)) {
@@ -992,17 +1017,19 @@ bool ShaderDiskCache::CacheFile::DropTornTail() {
             return false;
         }
         if (!header.Valid()) {
-            return false;
+            return confirm(header, good_end);
         }
         if (header.entry_size > size - good_end) {
             break;
         }
         Footer footer{};
         const size_t end = good_end + header.entry_size;
-        if (file.ReadAtArray(&footer, 1, end - sizeof(footer)) != sizeof(footer) ||
-            footer.version != Footer::ENTRY_VERSION || footer.entry_size != header.entry_size ||
-            footer.entry_id != count) {
+        if (file.ReadAtArray(&footer, 1, end - sizeof(footer)) != sizeof(footer)) {
             return false;
+        }
+        if (footer.version != Footer::ENTRY_VERSION || footer.entry_size != header.entry_size ||
+            footer.entry_id != count) {
+            return confirm(footer, end - sizeof(footer));
         }
         ++count;
         good_end = end;
@@ -1098,7 +1125,7 @@ bool ShaderDiskCache::CacheFile::SwitchMode(CacheOpMode mode) {
             return false;
         }
         if (!DropTornTail()) {
-            io_failed = true;
+            io_failed = !corrupt;
             LOG_WARNING(Render_Vulkan, "Shader cache read uncertain, preserving {}", filepath);
             return false;
         }
@@ -1135,6 +1162,19 @@ bool ShaderDiskCache::CacheFile::SwitchMode(CacheOpMode mode) {
         return FileUtil::Delete(filepath);
     }
     case CacheOpMode::RECREATE: {
+        if (corrupt) {
+            // Keep one diagnostic copy. If the file changed or a provider refuses
+            // the rename, leave the primary intact and use in-memory shaders.
+            const auto original_size = file_size;
+            if (!Measure() || file_size != original_size || !file.Close() ||
+                !FileUtil::Rename(filepath, filepath + ".bad")) {
+                io_failed = true;
+                return false;
+            }
+            LOG_WARNING(Render_Vulkan, "Isolated damaged shader cache {}", filepath);
+            curr_mode = CacheOpMode::NONE;
+            corrupt = false;
+        }
         if (!SwitchMode(CacheOpMode::DELETE)) {
             return false;
         }
@@ -1169,7 +1209,6 @@ std::span<const u8> ShaderDiskCache::CacheFile::ReadWindow(size_t position, size
     }
     return {cached_file_data.data() + offset, size};
 }
-
 
 }
 
@@ -1314,18 +1353,43 @@ void extra(){
  }
  const auto fresh=f;
  assert(f.size()==96*21);
- for(int mode=0;mode<4;++mode){
+ for(int fault=0; fault<4; ++fault) {
+  files["main"]=fresh;
+  files["main"][fresh.size()-(fault==1?15:16)]=fault==1?2:0;
+  const auto damaged=files["main"];
+  N::CacheFile cache; cache.SetFilePath("main");
+  if(fault==1){
+   assert(cache.SwitchMode(M::READ) && cache.GetTotalEntries()==3);
+   assert(!cache.CheckEnd(2*96,96));
+  }else assert(!cache.SwitchMode(M::READ));
+  if(fault==2 || fault==3){
+   if(fault==2) fail_renames={renames+1};
+   else files["main"].push_back(42);
+   assert(!cache.SwitchMode(M::RECREATE));
+   assert(files["main"].size()==fresh.size()+(fault==3));
+   fail_renames.clear();
+   continue;
+  }
+  assert(cache.SwitchMode(M::RECREATE));
+  assert(files.at("main.bad")==damaged);
+  cache.Append(T::FILE_INFO,0,std::span<const u8>(data),false);
+  cache.Append(T::FS_CONFIG,999,std::span<const u8>(data),false);
+  assert(cache.SwitchMode(M::READ));
+  assert(cache.GetTotalEntries()==2 && cache.CheckEnd(96,96));
+  assert(cache.ReadNext(cache.ReadFirst()).Id()==999);
+ }
+ std::cout<<"PASS footer isolation, count mismatch, new writes, failed rename and size change\n";
+ for(int mode=0;mode<3;++mode){
   f=fresh;
   if(mode==0){fault_a=20*96;fault_b=5*96;}
   if(mode==1){f.pop_back();fault_b=96*5;}
   if(mode==2)seek_error=true;
-  if(mode==3)f[f.size()-16]=0;
   auto before=f;N::CacheFile c;assert(!c.SwitchMode(M::READ));
   assert(!c.SwitchMode(M::RECREATE));assert(f==before);
   fault_a=fault_b=SIZE_MAX;seek_error=false;
  }
  f=fresh;
- std::cout<<"Cache fault tests: 21/21 retained, scan fault/seek failure/inconsistent footer preserved; <=3 pending completed entries\n";
+ std::cout<<"Cache fault tests: 21/21 retained, scan fault/seek failure/uncertain I/O preserved; <=3 pending completed entries\n";
  for(int method=0;method<2;++method)for(int mode=0;mode<11;++mode){
   if(method==0&&(mode==7||mode==8))continue;
   atomic_fs=method==0;renames=0;fail_renames.clear();

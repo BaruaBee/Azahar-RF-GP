@@ -77,6 +77,7 @@ import org.citra.citra_emu.features.settings.model.IntSetting
 import org.citra.citra_emu.features.settings.ui.SettingsActivity
 import org.citra.citra_emu.features.settings.utils.SettingsFile
 import org.citra.citra_emu.model.Game
+import org.citra.citra_emu.utils.CiaQueue
 import org.citra.citra_emu.utils.DirectoryInitialization
 import org.citra.citra_emu.utils.DirectoryInitialization.DirectoryInitializationState
 import org.citra.citra_emu.utils.EmulationLifecycleUtil
@@ -163,6 +164,7 @@ class EmulationFragment :
         val insertedCartridge = preferences.getString("insertedCartridge", "")
         NativeLibrary.setInsertedCartridge(insertedCartridge ?: "")
 
+        Log.gameLaunched = true
         Log.info("[EmulationFragment] Starting application " + launchPath)
 
         // So this fragment doesn't restart on configuration changes; i.e. rotation.
@@ -1977,8 +1979,15 @@ class EmulationFragment :
                     startupLoadStateSlot = -1
                     Thread({
                         Log.debug("[EmulationFragment] Starting emulation thread.")
-                        NativeLibrary.setStartupLoadStateSlot(slotToLoad)
-                        NativeLibrary.run(gamePath)
+                        // The worker shares this read lock, so a launch can still interrupt staging.
+                        val directory = CiaQueue.directoryLock.readLock()
+                        directory.lock()
+                        try {
+                            NativeLibrary.setStartupLoadStateSlot(slotToLoad)
+                            NativeLibrary.run(gamePath)
+                        } finally {
+                            directory.unlock()
+                        }
                     }, "NativeEmulation").start()
                 }
 

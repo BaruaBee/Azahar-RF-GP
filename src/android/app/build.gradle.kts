@@ -79,8 +79,8 @@ android {
         applicationId = "org.azahar_emu.azahar"
         minSdk = 29
         targetSdk = 37
-        versionCode = maxOf(34546655, autoVersion)
-        versionName = "b36570a5a-plus-perf2.1"
+        versionCode = maxOf(34553599, autoVersion)
+        versionName = "1.0.0-gp-b36570a5a"
 
         ndk {
             //noinspection ChromeOsAbiSupport

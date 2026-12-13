@@ -11,8 +11,8 @@
     <string name="home_search">搜索</string>
     <string name="home_games">应用</string>
     <string name="settings_description">配置模拟器设置项</string>
-    <string name="install_game_content">安装 CIA 文件</string>
-    <string name="install_game_content_description">安装应用、更新或 DLC</string>
+    <string name="install_game_content">CIA 安装管理器</string>
+    <string name="install_game_content_description">选择文件、扫描多级文件夹，查看进度和安装记录</string>
     <string name="share_log">分享日志文件</string>
     <string name="share_log_description">分享 Azahar 的日志文件来调试问题</string>
     <string name="gpu_driver_manager">GPU 驱动管理器</string>
@@ -21,7 +21,7 @@
     <string name="driver_already_installed">驱动已安装</string>
     <string name="custom_driver_not_supported">不支持自定义驱动</string>
     <string name="custom_driver_not_supported_description">此设备暂不支持自定义驱动。\n请之后再来查看您的设备是否已被支持！</string>
-    <string name="share_log_not_found">未找到日志文件</string>
+    <string name="share_log_not_found">无法导出日志。请运行游戏后重试，并检查用户目录下的 log 文件夹是否有非空日志。</string>
     <string name="select_games_folder">选择应用文件夹</string>
     <string name="select_games_folder_description">允许 Azahar 填充应用列表</string>
     <string name="about">关于</string>

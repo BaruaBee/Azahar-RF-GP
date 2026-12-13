@@ -19,6 +19,7 @@
 #include "core/hle/service/am/am.h"
 #include "core/hle/service/apt/applet_manager.h"
 #include "core/hle/service/apt/apt.h"
+#include "core/hle/service/apt/bcfnt/font_override.h"
 #include "core/hle/service/apt/apt_a.h"
 #include "core/hle/service/apt/apt_s.h"
 #include "core/hle/service/apt/apt_u.h"
@@ -226,6 +227,24 @@ bool Module::LoadSharedFont() {
         break;
     }
 
+    const auto& session = FontOverride::session;
+    u64 current_id{};
+    if (session.read && system.GetAppLoader().ReadProgramId(current_id) != Loader::ResultStatus::Success)
+        current_id = 0;
+    const auto choice = session.Resolve(current_id);
+    const auto try_override = [&](FontOverride::Phase phase) {
+        int selected{};
+        const auto font = session.Load(choice, phase, font_region_code == 3, selected);
+        if (font.empty())
+            return false;
+        std::memcpy(shared_font_mem->GetPointer(), font.data(), font.size());
+        LOG_INFO(Service_APT, "[Font1] loaded={} bytes={} region={} title={:016X}",
+                 selected == 2 ? "imported" : "bundled-zh", font.size(), font[4], current_id);
+        return true;
+    };
+    if (choice.per_title && try_override(FontOverride::Phase::Explicit))
+        return true;
+
     const u64_le shared_font_archive_id_low = 0x0004009b00014002 | ((font_region_code - 1) << 8);
 
     FileSys::NCCHArchive archive(shared_font_archive_id_low, Service::FS::MediaType::NAND);
@@ -233,11 +252,16 @@ bool Module::LoadSharedFont() {
     const FileSys::Path file_path(std::vector<u8>(20, 0));
     FileSys::Mode open_mode = {};
     open_mode.read_flag.Assign(1);
-    auto file_result = archive.OpenFile(file_path, open_mode, 0);
+    bool used_replacement{};
+    auto file_result = archive.OpenFileWithSource(file_path, open_mode, 0, used_replacement);
     if (file_result.Failed())
-        return false;
+        return try_override(FontOverride::Phase::MissingNative);
 
     auto romfs = std::move(file_result).Unwrap();
+    if (used_replacement && choice.source && try_override(FontOverride::Phase::MissingNative)) {
+        romfs->Close();
+        return true;
+    }
     std::vector<u8> romfs_buffer(romfs->GetSize());
     romfs->Read(0, romfs_buffer.size(), romfs_buffer.data());
     romfs->Close();
@@ -266,6 +290,9 @@ bool Module::LoadSharedFont() {
     static_assert(sizeof(shared_font_header) == 0x80, "shared_font_header has incorrect size");
 
     shared_font_header.status = 2; // successfully loaded
+    if (choice.source)
+        LOG_INFO(Service_APT, "[Font1] loaded={} region={} title={:016X}",
+                 used_replacement ? "system-fallback" : "nand", font_region_code, current_id);
     shared_font_header.region = font_region_code;
     shared_font_header.decompressed_size =
         DecompressLZ11(font_file.Data(), shared_font_mem->GetPointer(0x80));
@@ -285,12 +312,19 @@ bool Module::LoadLegacySharedFont() {
 
     FileUtil::CreateFullPath(filepath); // Create path if not already created
     FileUtil::IOFile file(filepath, "rb");
-    if (file.IsOpen()) {
-        file.ReadBytes(shared_font_mem->GetPointer(), file.GetSize());
-        return true;
-    }
-
-    return false;
+    if (!file.IsOpen())
+        return false;
+    const auto size = file.GetSize();
+    if (!size || size > FontOverride::Capacity)
+        return false;
+    FontOverride::Bytes bytes(size);
+    if (file.ReadBytes(bytes.data(), size) != size)
+        return false;
+    const auto font = FontOverride::Prepare(std::move(bytes));
+    if (font.empty())
+        return false;
+    std::memcpy(shared_font_mem->GetPointer(), font.data(), font.size());
+    return true;
 }
 
 void Module::APTInterface::GetSharedFont(Kernel::HLERequestContext& ctx) {

@@ -630,8 +630,11 @@ Z3DSWriteIOFile::~Z3DSWriteIOFile() {
 }
 
 bool Z3DSWriteIOFile::Close() {
-    impl->Close(Child().get(), written_uncompressed);
-    return Child()->Close();
+    if (!Child() || !Child()->IsOpen()) {
+        return true;
+    }
+    const bool finished = impl->Close(Child().get(), written_uncompressed);
+    return Child()->Close() && finished;
 }
 
 u64 Z3DSWriteIOFile::GetSize() const {

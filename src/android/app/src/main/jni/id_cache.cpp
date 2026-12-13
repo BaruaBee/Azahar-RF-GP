@@ -246,7 +246,7 @@ jint JNI_OnLoad(JavaVM* vm, void* reserved) {
     s_cia_install_helper_class = reinterpret_cast<jclass>(
         env->NewGlobalRef(env->FindClass("org/citra/citra_emu/utils/CiaInstallWorker")));
     s_cia_install_helper_set_progress =
-        env->GetMethodID(s_cia_install_helper_class, "setProgressCallback", "(II)V");
+        env->GetMethodID(s_cia_install_helper_class, "setProgressCallback", "(JJ)Z");
     // Initialize CIA InstallStatus map
     jclass cia_install_status_class =
         env->FindClass("org/citra/citra_emu/NativeLibrary$InstallStatus");

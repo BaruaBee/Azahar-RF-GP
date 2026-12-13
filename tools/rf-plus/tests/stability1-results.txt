@@ -1,0 +1,71 @@
+perf3.cpp
+Frame percentiles, threshold, pause, ring wrap and 5s window OK
+100 concurrent shader rounds, one claim each, overlap and publication OK
+200000 maps: 10667 wraps; records 200000 -> 31724; scheduler.Wait calls 193874 -> 11009; identical completion at every map
+transfer.cpp
+PASS cancellation, 5 GiB + 21 bytes, short read/write and close error
+
+main.cpp
+PASS success
+PASS cancel
+PASS cancel-at-cutoff
+PASS sync-error
+PASS fail-1
+PASS fail-2
+PASS fail-3
+PASS fail-4
+PASS fail-5
+PASS fail-6
+PASS fail-7
+PASS fail-8
+PASS exit-1
+PASS exit-2
+PASS exit-3
+PASS exit-4
+PASS exit-5
+PASS exit-6
+PASS exit-7
+PASS exit-8
+PASS mixed-1
+PASS mixed-2
+PASS mixed-3
+PASS mixed-4
+PASS mixed-5
+PASS mixed-6
+PASS mixed-7
+PASS mixed-8
+PASS mixed-9
+PASS partial
+PASS staging
+PASS exit-after-commit
+PASS cleanup-error
+PASS rollback-error
+PASS recovery-interrupt
+PASS recovery-fail
+PASS missing-swap
+PASS missing-done
+PASS torn
+PASS orphan
+40 passed; saves and extdata unchanged 272cc0b095b5a57dc2e5c8fd3d41bdacc9e908a965ee83d7ae605a6062863463
+
+gpu21.cpp
+25000 GC cases: ticks 166957 -> 24222, fb visits 4977031 -> 1176039
+Moving timeline, OOM and fatal errors, 3000 fallbacks, existing block reuse and 12 concurrent requests passed
+cache21.cpp
+Queued test: 513 -> 129 writes, byte-identical, cross-read OK
+3000 torn suffixes recovered
+Short I/O, failed flush, damaged zstd, lone write and >4 MiB boundary passed
+Concurrent producers: 4000 unique records, no gaps or duplicates
+PASS footer isolation, count mismatch, new writes, failed rename and size change
+Cache fault tests: 21/21 retained, scan fault/seek failure/uncertain I/O preserved; <=3 pending completed entries
+20 replacement cases passed: atomic, backup, rollback, restart, short writes, sync, corruption, rename faults
+Verified >4 MiB staged replacement, continued append and readback passed
+
+stability1.cpp
+PASS title lock, pending recovery, reset sidecars, partial failure and other titles intact
+
+PASS stop after commit receipt, skip related updates and DLC only
+PASS no destructive action during batch, reentrant migration and lock release
+PASS simulated foreground attempts, stop cutoff, game pause, receipt deduplication, directory changes, recovery and conflicts
+PASS ambiguous DLC, explicit selection and identical manifests
+PASS 20001 directories, cycles, cancel, extensions, grouping, 12 GiB, ordering, versions and conflicts

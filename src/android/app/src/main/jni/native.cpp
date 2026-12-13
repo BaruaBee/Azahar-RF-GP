@@ -46,6 +46,8 @@
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/camera/factory.h"
 #include "core/hle/service/am/am.h"
+#include "core/hle/service/am/install_transaction.h"
+#include "core/hle/service/apt/bcfnt/font_override.h"
 #include "core/hle/service/fs/archive.h"
 #include "core/hle/service/nfc/nfc.h"
 #include "core/hw/unique_data.h"
@@ -109,6 +111,22 @@ std::unique_ptr<PlayTime::PlayTimeManager> play_time_manager;
 jlong ptm_current_title_id = std::numeric_limits<jlong>::max(); // Arbitrary default value
 
 std::atomic<bool> stop_run{true};
+static std::mutex title_gate;
+static std::mutex publication_gate;
+static std::atomic_uint game_requests{};
+static std::string cia_journal;
+// Mutated only while holding title_gate and publication_gate, in that order.
+static bool cia_recovery_needed{};
+static u64 pending_title{};
+
+static bool RecoverTitles() {
+    using Transaction = Service::AM::InstallTransaction;
+    cia_recovery_needed = !Transaction::Recover(cia_journal);
+    pending_title = cia_recovery_needed ? Transaction::PendingTitle(cia_journal) : 0;
+    if (pending_title && Service::AM::GetTitleMediaType(pending_title) != Service::FS::MediaType::SDMC)
+        pending_title = 0;
+    return !cia_recovery_needed;
+}
 std::atomic<bool> pause_emulation{false};
 std::atomic<int> startup_load_state_slot{-1};
 
@@ -245,6 +263,43 @@ static void WaitForEmulationSurfaces(std::unique_lock<std::recursive_mutex>& sur
     surface_cv.wait(surface_lock, [] { return s_surface != nullptr; });
 }
 
+namespace Font1 = Service::APT::FontOverride;
+
+static Font1::Bytes PrepareFont(JNIEnv* env, jbyteArray bytes) {
+    if (!bytes)
+        return {};
+    const auto length = env->GetArrayLength(bytes);
+    if (length <= 0 || static_cast<size_t>(length) > Font1::Capacity)
+        return {};
+    Font1::Bytes data;
+    data.reserve(length + Font1::Header);
+    data.resize(length);
+    env->GetByteArrayRegion(bytes, 0, length, reinterpret_cast<jbyte*>(data.data()));
+    return Font1::Prepare(std::move(data));
+}
+
+static Font1::Bytes ReadFont(bool imported) {
+    const auto started = std::chrono::steady_clock::now();
+    auto* env = IDCache::GetEnvForThread();
+    const auto cls = IDCache::GetNativeLibraryClass();
+    const auto method = env->GetStaticMethodID(cls, "readSharedFont", "(Z)[B");
+    auto bytes = method ? static_cast<jbyteArray>(env->CallStaticObjectMethod(cls, method, imported))
+                        : nullptr;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return {};
+    }
+    auto font = PrepareFont(env, bytes);
+    env->DeleteLocalRef(bytes);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    LOG_INFO(Frontend, "[Font1] read={} bytes={} us={}", imported ? "imported" : "bundled-zh",
+             font.size(), std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
+    if (font.empty())
+        LOG_WARNING(Frontend, "[Font1] {} unavailable, trying fallback",
+                    imported ? "imported font" : "bundled font");
+    return font;
+}
+
 static Core::System::ResultStatus RunCitra(const std::string& filepath) {
     Common::Checked::SetRole(Common::Checked::Role::Emulation);
     // Citra core only supports a single running instance
@@ -305,13 +360,23 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
     FileUtil::SetCurrentRomPath(filepath);
     auto app_loader = Loader::GetLoader(filepath);
     if (app_loader) {
-        app_loader->ReadProgramId(program_id);
+        const auto status = app_loader->ReadProgramId(program_id);
+        if (pending_title && (status != Loader::ResultStatus::Success ||
+                              !Service::AM::InstallTransaction::UnrelatedGame(pending_title, program_id)))
+            return Core::System::ResultStatus::ErrorLoader;
         system.RegisterAppLoaderEarly(app_loader);
+    } else if (pending_title) {
+        return Core::System::ResultStatus::ErrorLoader;
     }
 
     // Forces a config reload on game boot, if the user changed settings in the UI
     Config game_config(program_id);
     game_config.ApplyDrawSettings();
+    const auto font_source = game_config.SharedFontSource();
+    LOG_INFO(Frontend, "[Font1] title={:016X} requested={} per_title={}", program_id,
+             font_source.source, font_source.per_title);
+    Font1::session = {program_id, font_source, ReadFont, Config::SharedFontForJump};
+    SCOPE_EXIT({ Font1::session = {}; });
     LOG_INFO(HW_GPU, "[RF-Draw] title={:016X} keep_twin={} keep_all={}", program_id,
              RFCompat::KeepTwin(), RFCompat::KeepDraws());
     system.ApplySettings();
@@ -536,6 +601,11 @@ bool InitializeGpuDriver(const std::string& hook_lib_dir, const std::string& cus
 }
 
 extern "C" {
+
+jboolean Java_org_citra_citra_1emu_NativeLibrary_validateSharedFont(JNIEnv* env, jobject,
+                                                                    jbyteArray bytes) {
+    return !PrepareFont(env, bytes).empty();
+}
 
 void Java_org_citra_citra_1emu_NativeLibrary_surfaceChanged(JNIEnv* env,
                                                             [[maybe_unused]] jobject obj,
@@ -835,11 +905,16 @@ void Java_org_citra_citra_1emu_NativeLibrary_setUserDirectory(JNIEnv* env,
 
 jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getInstalledGamePathsImpl(
     JNIEnv* env, [[maybe_unused]] jclass clazz) {
+    std::scoped_lock scan_lock{publication_gate};
+    if (cia_recovery_needed && !pending_title)
+        return env->NewObjectArray(0, env->FindClass("java/lang/String"), nullptr);
     std::vector<std::string> games;
     Service::FS::MediaType media_type;
     const FileUtil::DirectoryEntryCallable ScanDir = [&games, &ScanDir, &media_type](
                                                          u64*, const std::string& directory,
                                                          const std::string& virtual_name) {
+        if (virtual_name.ends_with(".rfpart") || virtual_name.ends_with(".rfbackup"))
+            return true;
         std::string path = directory + virtual_name;
         if (FileUtil::IsDirectory(path)) {
             path += '/';
@@ -849,6 +924,12 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getInstalledGamePathsImpl(
                 return false;
             auto loader = Loader::GetLoader(path);
             if (loader) {
+                if (pending_title) {
+                    u64 id{};
+                    if (loader->ReadProgramId(id) != Loader::ResultStatus::Success ||
+                        !Service::AM::InstallTransaction::UnrelatedGame(pending_title, id))
+                        return true;
+                }
                 bool executable{};
                 const Loader::ResultStatus result = loader->IsExecutable(executable);
                 if (Loader::ResultStatus::Success == result && executable) {
@@ -1191,7 +1272,18 @@ void Java_org_citra_citra_1emu_NativeLibrary_run__Ljava_lang_String_2(JNIEnv* en
         running_cv.notify_all();
     }
 
-    const Core::System::ResultStatus result{RunCitra(path)};
+    // A launch request interrupts staging at the next checkpoint. A publication
+    // already in progress finishes or rolls back before the loader opens a title.
+    ++game_requests;
+    std::unique_lock title_lock{title_gate};
+    --game_requests;
+    {
+        std::scoped_lock publish{publication_gate};
+        RecoverTitles();
+    }
+    const bool ready = !cia_recovery_needed || pending_title != 0;
+    const auto result = ready ? RunCitra(path) : Core::System::ResultStatus::ErrorLoader;
+    title_lock.unlock();
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     // The driver's log and what else was written for this game, to where the user finds it
     Common::Diagnostics::CollectFiles();
@@ -1322,16 +1414,65 @@ JNIEXPORT void JNICALL Java_org_citra_citra_1emu_utils_NetPlayManager_netPlayUnb
     multiplayer->NetPlayUnbanUser(GetJString(env, username));
 }
 
-JNIEXPORT jobject JNICALL Java_org_citra_citra_1emu_utils_CiaInstallWorker_installCIA(
-    JNIEnv* env, jobject jobj, jstring jpath) {
-    std::string path = GetJString(env, jpath);
-    Service::AM::InstallStatus res = Service::AM::InstallCIA(
-        path, [env, jobj](std::size_t total_bytes_read, std::size_t file_size) {
-            env->CallVoidMethod(jobj, IDCache::GetCiaInstallHelperSetProgress(),
-                                static_cast<jint>(file_size), static_cast<jint>(total_bytes_read));
-        });
+JNIEXPORT jboolean JNICALL Java_org_citra_citra_1emu_NativeLibrary_recoverCia(
+    JNIEnv* env, jobject, jstring journal) {
+    std::unique_lock lock{title_gate, std::try_to_lock};
+    if (!lock) return JNI_FALSE;
+    std::scoped_lock publish{publication_gate};
+    cia_journal = GetJString(env, journal);
+    return RecoverTitles();
+}
 
-    return IDCache::GetJavaCiaInstallStatus(res);
+JNIEXPORT jstring JNICALL Java_org_citra_citra_1emu_NativeLibrary_inspectCia(
+    JNIEnv* env, jobject, jstring path) {
+    std::scoped_lock publish{publication_gate};
+    return ToJString(env, Service::AM::InspectCIA(GetJString(env, path)));
+}
+
+JNIEXPORT jstring JNICALL Java_org_citra_citra_1emu_utils_CiaInstallWorker_installCIA(
+    JNIEnv* env, jobject jobj, jstring jpath, jstring expected, jstring journal, jstring token) {
+    using namespace Service::AM;
+    std::unique_lock lock{title_gate, std::try_to_lock};
+    if (!lock || game_requests.load()) return env->NewStringUTF("playing");
+    if (cia_journal.empty() || cia_journal != GetJString(env, journal))
+        return env->NewStringUTF("directory");
+    std::unique_lock publish{publication_gate};
+    if (!RecoverTitles())
+        return env->NewStringUTF("recovery");
+    publish.unlock();
+    const char* failure = nullptr;
+    const auto report = [&](jlong done, jlong total) {
+        if (game_requests.load()) {
+            failure = "playing";
+            return false;
+        }
+        return env->CallBooleanMethod(jobj, IDCache::GetCiaInstallHelperSetProgress(), done, total) ==
+               JNI_TRUE;
+    };
+    const InstallControl control{
+        .expected = GetJString(env, expected),
+        .progress = report,
+        .journal = cia_journal,
+        .token = GetJString(env, token),
+        .enter_commit = [&] { publish.lock(); return report(-1, -1); },
+        .error = [&](const char* reason) { failure = reason; }};
+    const auto result = InstallCIA(GetJString(env, jpath), nullptr, &control);
+    if (InstallTransaction::Pending(cia_journal)) {
+        if (!publish.owns_lock()) publish.lock();
+        cia_recovery_needed = true;
+        pending_title = 0; // Re-evaluate the scope under both locks at the next recovery.
+        if (!env->ExceptionCheck()) return env->NewStringUTF("recovery");
+    }
+    if (env->ExceptionCheck()) return nullptr;
+    if (failure) return env->NewStringUTF(failure);
+    switch (result) {
+    case InstallStatus::Success: return env->NewStringUTF("ok");
+    case InstallStatus::ErrorInvalid: return env->NewStringUTF("invalid");
+    case InstallStatus::ErrorEncrypted: return env->NewStringUTF("encrypted");
+    case InstallStatus::ErrorFailedToOpenFile:
+    case InstallStatus::ErrorFileNotFound: return env->NewStringUTF("read");
+    default: return env->NewStringUTF("failed");
+    }
 }
 
 static jobjectArray BuildSavestateInfoArray(JNIEnv* env,
@@ -1458,6 +1599,11 @@ void Java_org_citra_citra_1emu_NativeLibrary_setInsertedCartridge(JNIEnv* env, j
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_uninstallTitle(JNIEnv* env, jobject obj,
                                                                 jlong j_titleid, jint j_mediatype) {
+    std::unique_lock lock{title_gate, std::try_to_lock};
+    if (!lock || game_requests.load() || !j_titleid) return JNI_FALSE;
+    std::scoped_lock publish{publication_gate};
+    if (cia_recovery_needed || Service::AM::InstallTransaction::Pending(cia_journal))
+        return JNI_FALSE;
     const auto titleid = static_cast<u64>(j_titleid);
     const auto result =
         Service::AM::UninstallProgram(static_cast<Service::FS::MediaType>(j_mediatype), titleid);
@@ -1475,28 +1621,32 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_nativeFileExists(JNIEnv* env, j
     return FileUtil::Exists(path);
 }
 
-void Java_org_citra_citra_1emu_NativeLibrary_deleteVulkanShaderCache(JNIEnv* env, jobject obj,
-                                                                     jlong title_id) {
-    for (const std::string_view cache_type : {"vs", "fs", "gs", "pl"}) {
-        const std::string path =
-            fmt::format("{}vulkan/transferable/{:016X}_{}.vkch",
-                        FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir), title_id, cache_type);
-        LOG_INFO(Frontend, "Deleting shader file: {}", path);
-        FileUtil::Delete(path);
+jboolean Java_org_citra_citra_1emu_NativeLibrary_deleteVulkanShaderCache(JNIEnv*, jobject,
+                                                                         jlong title_id) {
+    std::unique_lock lock{title_gate, std::try_to_lock};
+    if (!lock || game_requests.load() || !title_id) return JNI_FALSE;
+    const auto dir = FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) + "vulkan/";
+    bool ok = true;
+    for (const std::string_view type : {"vs", "fs", "gs", "pl"}) {
+        const auto stem = fmt::format("{}transferable/{:016X}_{}", dir, title_id, type);
+        // Remove recovery candidates before the primary, so a partial reset
+        // cannot silently promote an older cache on next launch.
+        bool cleared = true;
+        for (const auto suffix : {"_temp.vkch", ".vkch.bak", ".vkch.bad"})
+            cleared &= FileUtil::Delete(stem + suffix);
+        ok &= cleared && FileUtil::Delete(stem + ".vkch");
     }
-
-    FileUtil::ForeachDirectoryEntry(
-        nullptr,
-        fmt::format("{}vulkan/pipeline", FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir)),
-        [title_id]([[maybe_unused]] u64* num_entries_out, const std::string& directory,
-                   const std::string& virtual_name) {
-            if (virtual_name.starts_with(fmt::format("{:016X}", title_id))) {
-                std::string path = directory + DIR_SEP + virtual_name;
-                LOG_INFO(Frontend, "Deleting shader file: {}", path);
-                FileUtil::Delete(path);
-            }
-            return true;
-        });
+    const auto pipeline = dir + "pipeline";
+    if (FileUtil::Exists(pipeline)) {
+        const auto prefix = fmt::format("{:016X}-", title_id);
+        ok &= FileUtil::ForeachDirectoryEntry(
+            nullptr, pipeline, [&](u64*, const std::string& directory, const std::string& name) {
+                if (name.starts_with(prefix))
+                    ok &= FileUtil::Delete(directory + DIR_SEP + name);
+                return true;
+            });
+    }
+    return ok;
 }
 
 void JNICALL Java_org_citra_citra_1emu_NativeLibrary_addDefaultSetting(JNIEnv* env, jobject obj,

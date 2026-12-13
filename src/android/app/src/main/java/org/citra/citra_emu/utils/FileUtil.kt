@@ -9,7 +9,6 @@ import android.database.Cursor
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.system.Os
-import android.util.Pair
 import androidx.core.net.toUri
 import androidx.documentfile.provider.DocumentFile
 import java.io.BufferedInputStream
@@ -125,7 +124,9 @@ object FileUtil {
      * @return CheapDocument lists.
      */
     @JvmStatic
-    fun listFiles(uri: Uri): Array<CheapDocument> {
+    fun listFiles(uri: Uri): Array<CheapDocument> = listFiles(uri, false)
+
+    private fun listFiles(uri: Uri, strict: Boolean): Array<CheapDocument> {
         val columns = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
@@ -151,6 +152,7 @@ object FileUtil {
                 results.add(document)
             }
         } catch (e: Exception) {
+            if (strict) throw e
             Log.error("[FileUtil]: Cannot list file error: " + e.message)
         } finally {
             closeQuietly(c)
@@ -363,61 +365,43 @@ object FileUtil {
             val sourceUri = Uri.parse(sourcePath)
             val destinationUri = Uri.parse(destinationPath)
             val files: MutableList<Pair<CheapDocument, DocumentFile>> = ArrayList()
-            val dirs: MutableList<Pair<Uri, Uri>> = ArrayList()
-            dirs.add(Pair(sourceUri, destinationUri))
-
-            // Searching all files which need to be copied and struct the directory in destination
+            val destination = requireNotNull(DocumentFile.fromTreeUri(context, destinationUri))
+            val dirs = ArrayDeque<Pair<Uri, DocumentFile>>()
+            val visited = HashSet<Uri>()
+            val targetId = DocumentsContract.getTreeDocumentId(destinationUri)
+            dirs.addLast(sourceUri to destination)
             while (dirs.isNotEmpty()) {
-                val fromDir = DocumentFile.fromTreeUri(context, dirs[0].first)
-                val toDir = DocumentFile.fromTreeUri(context, dirs[0].second)
-                if (fromDir == null || toDir == null) {
-                    continue
-                }
-
-                val fromUri = fromDir.uri
-                listener?.onSearchProgress(fromUri.path ?: "")
-                val documents = listFiles(fromUri)
-                for (document in documents) {
-                    // Prevent infinite recursion if the source dir is being copied to a dir within itself
-                    if (document.filename == toDir.name) {
-                        continue
-                    }
-
+                val (fromUri, toDir) = dirs.removeFirst()
+                check(visited.add(fromUri))
+                listener?.onSearchProgress(fromUri.path.orEmpty())
+                for (document in listFiles(fromUri, true)) {
+                    if (document.uri.authority == destinationUri.authority &&
+                        DocumentsContract.getDocumentId(document.uri) == targetId
+                    ) continue
                     val filename = document.filename
-                    if (document.isDirectory) {
-                        var target = toDir.findFile(filename)
-                        if (target == null || !target.exists()) {
-                            target = toDir.createDirectory(filename)
-                        }
-                        if (target == null) {
-                            continue
-                        }
-
-                        dirs.add(Pair(document.uri, target.uri))
+                    val target = requireNotNull(toDir.findFile(filename) ?: if (document.isDirectory) {
+                        toDir.createDirectory(filename)
                     } else {
-                        var target = toDir.findFile(filename)
-                        if (target == null || !target.exists()) {
-                            target = toDir.createFile(document.mimeType, document.filename)
-                        }
-                        if (target == null) {
-                            continue
-                        }
-
-                        files.add(Pair(document, target))
+                        toDir.createFile(document.mimeType, filename)
+                    })
+                    check(target.isDirectory == document.isDirectory && target.name == filename)
+                    if (document.isDirectory) {
+                        dirs.addLast(document.uri to target)
+                    } else {
+                        files.add(document to target)
                     }
                 }
-                dirs.removeAt(0)
             }
-
-            var progress = 0
-            for (file in files) {
-                val to = file.second
-                val toUri = to.uri
-                val toPath = toUri.path ?: ""
-                val toParent = to.parentFile ?: continue
-                copyFile(file.first.uri, toParent.uri, to.name!!)
-                progress++
-                listener?.onCopyProgress(toPath, progress, files.size)
+            files.forEachIndexed { index, (source, target) ->
+                check(source.uri.authority != target.uri.authority ||
+                    DocumentsContract.getDocumentId(source.uri) != DocumentsContract.getDocumentId(target.uri))
+                val resolver = context.contentResolver
+                requireNotNull(resolver.openInputStream(source.uri)).use { input ->
+                    requireNotNull(resolver.openOutputStream(target.uri, "wt")).use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                listener?.onCopyProgress(target.uri.path.orEmpty(), index + 1, files.size)
             }
             listener?.onComplete()
         } catch (e: Exception) {

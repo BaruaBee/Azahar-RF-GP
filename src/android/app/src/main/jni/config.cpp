@@ -18,6 +18,7 @@
 #include "common/setting_keys.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/hle/service/apt/bcfnt/font_override.h"
 #include "core/hle/service/cfg/cfg.h"
 #include "core/hle/service/service.h"
 #include "input_common/main.h"
@@ -434,6 +435,34 @@ void Config::Reload() {
 void Config::ApplyDrawSettings() {
     RFCompat::keep_twin_draws = GetSettingFromKey<bool>("Renderer", "keep_twin_draws", false);
     RFCompat::keep_all_draws = GetSettingFromKey<bool>("Renderer", "keep_all_draws", false);
+}
+
+Service::APT::FontOverride::Choice Config::SharedFontSource() {
+    return {GetSettingFromKey<int>("System", "shared_font_source", 0),
+            per_game_config && per_game_config->HasValue("System", "shared_font_source")};
+}
+
+// APT can reboot to another title without returning to RunCitra. Read just
+// the font setting here. Constructing Config would reapply unrelated settings.
+Service::APT::FontOverride::Choice Config::SharedFontForJump(u64 title_id) {
+    if (!title_id)
+        return {};
+    const auto base = FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir);
+    std::ostringstream name;
+    name << "custom/" << std::uppercase << std::hex << std::setw(16) << std::setfill('0')
+         << title_id << ".ini";
+    const auto custom_path = base + name.str();
+    for (const auto& path : {custom_path, base + "config.ini"}) {
+        std::string data;
+        FileUtil::ReadFileToString(true, path, data);
+        if (data.empty())
+            continue;
+        INIReader ini(data.c_str(), data.size());
+        if (ini.ParseError() >= 0 && ini.HasValue("System", "shared_font_source"))
+            return {static_cast<int>(ini.GetInteger("System", "shared_font_source", 0)),
+                    path == custom_path};
+    }
+    return {};
 }
 
 void Config::LoadPerGameConfig(u64 title_id) {

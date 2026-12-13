@@ -406,6 +406,26 @@ class SettingsFragmentPresenter(
                     BooleanSetting.REQUIRED_ONLINE_LLE_MODULES.defaultValue
                 )
             )
+            add(
+                SingleChoiceSetting(
+                    editingSettings,
+                    IntSetting.SHARED_FONT_SOURCE,
+                    R.string.shared_font_source,
+                    R.string.shared_font_desc,
+                    R.array.shared_font_choices,
+                    R.array.shared_font_values,
+                    IntSetting.SHARED_FONT_SOURCE.key,
+                    IntSetting.SHARED_FONT_SOURCE.defaultValue
+                )
+            )
+            add(
+                RunnableSetting(
+                    R.string.import_shared_font,
+                    R.string.import_shared_font_desc,
+                    false,
+                    runnable = { settingsActivity.pickSharedFont() }
+                )
+            )
             add(HeaderSetting(R.string.profile_settings))
             add(
                 SingleChoiceSetting(

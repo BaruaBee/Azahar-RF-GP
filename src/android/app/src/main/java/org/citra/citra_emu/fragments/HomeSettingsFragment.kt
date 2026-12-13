@@ -4,6 +4,7 @@
 
 package org.citra.citra_emu.fragments
 
+import android.content.ClipData
 import android.content.Intent
 import android.os.Bundle
 import android.view.LayoutInflater
@@ -12,6 +13,7 @@ import android.view.ViewGroup
 import android.view.ViewGroup.MarginLayoutParams
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
@@ -29,9 +31,12 @@ import androidx.recyclerview.widget.GridLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.transition.MaterialSharedAxis
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.HomeNavigationDirections
 import org.citra.citra_emu.R
@@ -50,6 +55,7 @@ import org.citra.citra_emu.utils.BuildUtil
 import org.citra.citra_emu.utils.GpuDriverHelper
 import org.citra.citra_emu.utils.Log
 import org.citra.citra_emu.utils.PermissionsHandler
+import org.citra.citra_emu.utils.createLogSnapshot
 import org.citra.citra_emu.viewmodel.DriverViewModel
 import org.citra.citra_emu.viewmodel.HomeViewModel
 
@@ -147,7 +153,7 @@ class HomeSettingsFragment : Fragment() {
                 R.string.install_game_content,
                 R.string.install_game_content_description,
                 R.drawable.ic_install,
-                { mainActivity.ciaFileInstaller.launch(true) }
+                { mainActivity.showCiaInstaller() }
             ),
             HomeSetting(
                 R.string.setup_system_files,
@@ -308,33 +314,39 @@ class HomeSettingsFragment : Fragment() {
         _binding = null
     }
 
-    private fun shareLog() {
-        // The file is otherwise only as far as the last error line: the end of the session,
-        // which is what whoever reads the log wants, would stay behind in the buffer
-        Log.flush()
-        val logDirectory = DocumentFile.fromTreeUri(
-            requireContext(),
-            PermissionsHandler.citraDirectory
-        )?.findFile("log")
-        val currentLog = logDirectory?.findFile("azahar_log.txt")
-        val oldLog = logDirectory?.findFile("azahar_log.old.txt")
+    private var shareJob: Job? = null
 
-        val intent = Intent().apply {
-            action = Intent.ACTION_SEND
-            type = "text/plain"
-        }
-        if (!Log.gameLaunched && oldLog?.exists() == true) {
-            intent.putExtra(Intent.EXTRA_STREAM, oldLog.uri)
-            startActivity(Intent.createChooser(intent, getText(R.string.share_log)))
-        } else if (currentLog?.exists() == true) {
-            intent.putExtra(Intent.EXTRA_STREAM, currentLog.uri)
-            startActivity(Intent.createChooser(intent, getText(R.string.share_log)))
-        } else {
-            Toast.makeText(
-                requireContext(),
-                getText(R.string.share_log_not_found),
-                Toast.LENGTH_SHORT
-            ).show()
+    private fun shareLog() {
+        if (shareJob?.isActive == true) return
+        val app = requireContext().applicationContext
+        val launched = Log.gameLaunched
+        shareJob = viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val uri = withContext(Dispatchers.IO) {
+                    Log.flush()
+                    val logs = DocumentFile.fromTreeUri(app, PermissionsHandler.citraDirectory)
+                        ?.findFile("log") ?: return@withContext null
+                    val file = createLogSnapshot(app.cacheDir, launched) { name ->
+                        logs.findFile(name)?.let { app.contentResolver.openInputStream(it.uri) }
+                    } ?: return@withContext null
+                    FileProvider.getUriForFile(app, "${app.packageName}.sharedlogs", file)
+                }
+                if (uri != null) {
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        clipData = ClipData.newRawUri("Azahar log", uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(Intent.createChooser(send, getText(R.string.share_log)))
+                    return@launch
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("Azahar", "Could not share log", e)
+            }
+            Toast.makeText(app, R.string.share_log_not_found, Toast.LENGTH_LONG).show()
         }
     }
 

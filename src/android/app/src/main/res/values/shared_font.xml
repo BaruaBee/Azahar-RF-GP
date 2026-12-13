@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shared_font_source">Shared font</string>
+    <string name="shared_font_desc">Global choices keep native 3DS fonts and use the system font for Korea. To force a font, select it in the game settings. Restart the game to apply.</string>
+    <string-array name="shared_font_choices">
+        <item>System default</item>
+        <item>Built-in Chinese</item>
+        <item>Imported font</item>
+    </string-array>
+    <integer-array name="shared_font_values">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+    </integer-array>
+    <string name="import_shared_font">Import shared_font.bin</string>
+    <string name="import_shared_font_desc">Select an APT font dump or raw BCFNT. This replaces the imported copy for all games using it. The system font stays unchanged.</string>
+    <string name="shared_font_ready">Imported. Select Imported font and restart the game.</string>
+    <string name="shared_font_failed">Import failed. Check the font format, size and storage access.</string>
+</resources>

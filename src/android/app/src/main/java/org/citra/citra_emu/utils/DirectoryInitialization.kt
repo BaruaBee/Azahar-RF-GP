@@ -45,6 +45,15 @@ object DirectoryInitialization {
                     NativeLibrary.createLogFile()
                     NativeLibrary.logUserDirectory(userPath.toString())
                     NativeLibrary.createConfigFile()
+                    // Resolve the previous publication before exposing this user directory.
+                    if (!NativeLibrary.recoverCia(CiaQueue.journal(context))) {
+                        context.mainExecutor.execute {
+                            android.widget.Toast.makeText(context, context.ciaText(
+                                "安装恢复未完成，请检查存储和权限，保留备份后重启应用",
+                                "Recovery pending. Check storage and permissions, keep backups and restart."
+                            ), android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    }
                     GpuDriverHelper.initializeDriverParameters()
                     NativeLibrary.setShaderPresetFolder(ShaderPack.folder.path)
                     DirectoryInitializationState.CITRA_DIRECTORIES_INITIALIZED

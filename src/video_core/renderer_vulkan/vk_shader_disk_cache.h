@@ -310,6 +310,11 @@ private:
         bool SwitchMode(CacheOpMode mode);
 
         bool VerifyReplacement();
+        bool CheckEnd(size_t position, size_t length);
+        void MarkCorrupt() {
+            if (!io_failed && !staging)
+                corrupt = true;
+        }
 
     private:
         bool DropTornTail();
@@ -317,6 +322,7 @@ private:
         // The reader or the sole append worker owns these until WaitForRequests.
         // A mode change must never erase evidence of a failed read or write.
         bool io_failed{};
+        bool corrupt{};
         const bool staging{};
         u64 staged_hash{};
         // A view is valid until the next read. CacheEntry owns any retained data.

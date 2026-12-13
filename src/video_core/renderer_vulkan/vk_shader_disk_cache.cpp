@@ -26,6 +26,7 @@
 #define MALFORMED_DISK_CACHE                                                                       \
     do {                                                                                           \
         LOG_ERROR(Render_Vulkan, "Malformed disk shader cache");                                   \
+        source_cache.MarkCorrupt();                                                                \
         cleanup_on_error();                                                                        \
         return false;                                                                              \
     } while (0)
@@ -929,6 +930,15 @@ bool ShaderDiskCache::CacheFile::Measure() {
     return true;
 }
 
+// The normal loader already walks the entries. Comparing the final offset detects a
+// plausible but incorrect footer count without a second scan of a healthy cache.
+bool ShaderDiskCache::CacheFile::CheckEnd(size_t position, size_t length) {
+    if (position <= file_size && length == file_size - position)
+        return true;
+    MarkCorrupt();
+    return false;
+}
+
 bool ShaderDiskCache::CacheFile::DropTornTail() {
     using Header = CacheEntry::CacheEntryHeader;
     using Footer = CacheEntry::CacheEntryFooter;
@@ -957,6 +967,16 @@ bool ShaderDiskCache::CacheFile::DropTornTail() {
 
     // Only a record crossing the physical EOF or a partial header proves a torn
     // append. A short pread or an inconsistent complete record proves no such thing.
+    // Do not classify a transient short read as corruption. On a contradictory
+    // complete record, confirm the bytes and file size before allowing isolation.
+    const auto confirm = [&](const auto& value, size_t pos) {
+        auto again = value;
+        if (file.ReadAtArray(&again, 1, pos) == sizeof(value) &&
+            std::memcmp(&again, &value, sizeof(value)) == 0 && Measure() && file_size == size) {
+            MarkCorrupt();
+        }
+        return false;
+    };
     size_t good_end = 0;
     size_t count = 0;
     while (size - good_end >= sizeof(Header)) {
@@ -965,17 +985,19 @@ bool ShaderDiskCache::CacheFile::DropTornTail() {
             return false;
         }
         if (!header.Valid()) {
-            return false;
+            return confirm(header, good_end);
         }
         if (header.entry_size > size - good_end) {
             break;
         }
         Footer footer{};
         const size_t end = good_end + header.entry_size;
-        if (file.ReadAtArray(&footer, 1, end - sizeof(footer)) != sizeof(footer) ||
-            footer.version != Footer::ENTRY_VERSION || footer.entry_size != header.entry_size ||
-            footer.entry_id != count) {
+        if (file.ReadAtArray(&footer, 1, end - sizeof(footer)) != sizeof(footer)) {
             return false;
+        }
+        if (footer.version != Footer::ENTRY_VERSION || footer.entry_size != header.entry_size ||
+            footer.entry_id != count) {
+            return confirm(footer, end - sizeof(footer));
         }
         ++count;
         good_end = end;
@@ -1071,7 +1093,7 @@ bool ShaderDiskCache::CacheFile::SwitchMode(CacheOpMode mode) {
             return false;
         }
         if (!DropTornTail()) {
-            io_failed = true;
+            io_failed = !corrupt;
             LOG_WARNING(Render_Vulkan, "Shader cache read uncertain, preserving {}", filepath);
             return false;
         }
@@ -1108,6 +1130,19 @@ bool ShaderDiskCache::CacheFile::SwitchMode(CacheOpMode mode) {
         return FileUtil::Delete(filepath);
     }
     case CacheOpMode::RECREATE: {
+        if (corrupt) {
+            // Keep one diagnostic copy. If the file changed or a provider refuses
+            // the rename, leave the primary intact and use in-memory shaders.
+            const auto original_size = file_size;
+            if (!Measure() || file_size != original_size || !file.Close() ||
+                !FileUtil::Rename(filepath, filepath + ".bad")) {
+                io_failed = true;
+                return false;
+            }
+            LOG_WARNING(Render_Vulkan, "Isolated damaged shader cache {}", filepath);
+            curr_mode = CacheOpMode::NONE;
+            corrupt = false;
+        }
         if (!SwitchMode(CacheOpMode::DELETE)) {
             return false;
         }
@@ -1283,6 +1318,7 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
         return false;
     }
 
+    auto& source_cache = vs_cache;
     u32 tot_entries = vs_cache.GetTotalEntries();
     auto curr = vs_cache.ReadFirst();
     if (!curr.Valid() || curr.Type() != CacheEntryType::FILE_INFO) {
@@ -1396,6 +1432,10 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
         } else {
             MALFORMED_DISK_CACHE;
         }
+    }
+
+    if (!vs_cache.CheckEnd(curr_offset, curr_header.entry_size)) {
+        MALFORMED_DISK_CACHE;
     }
 
     // Once we have all the shader instances created from SPIRV, we can link them to the VS configs.
@@ -1652,6 +1692,7 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
         return false;
     }
 
+    auto& source_cache = fs_cache;
     u32 tot_entries = fs_cache.GetTotalEntries();
     auto curr = fs_cache.ReadFirst();
     if (!curr.Valid() || curr.Type() != CacheEntryType::FILE_INFO) {
@@ -1755,6 +1796,10 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
         } else {
             MALFORMED_DISK_CACHE;
         }
+    }
+
+    if (!fs_cache.CheckEnd(curr_offset, curr_header.entry_size)) {
+        MALFORMED_DISK_CACHE;
     }
 
     // Once we have all the shader instances created from SPIRV, we can link them to the FS configs.
@@ -1875,6 +1920,7 @@ bool ShaderDiskCache::InitGSCache(const std::atomic_bool& stop_loading,
         return false;
     }
 
+    auto& source_cache = gs_cache;
     u32 tot_entries = gs_cache.GetTotalEntries();
     auto curr = gs_cache.ReadFirst();
     if (!curr.Valid() || curr.Type() != CacheEntryType::FILE_INFO) {
@@ -1996,6 +2042,10 @@ bool ShaderDiskCache::InitGSCache(const std::atomic_bool& stop_loading,
         }
     }
 
+    if (!gs_cache.CheckEnd(curr_offset, curr_header.entry_size)) {
+        MALFORMED_DISK_CACHE;
+    }
+
     // Once we have all the shader instances created from SPIRV, we can link them to the FS configs.
     LOG_DEBUG(Render_Vulkan, "Linking with config entries.");
 
@@ -2106,6 +2156,7 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
         return false;
     }
 
+    auto& source_cache = pl_cache;
     u32 tot_entries = pl_cache.GetTotalEntries();
     auto curr = pl_cache.ReadFirst();
     if (!curr.Valid() || curr.Type() != CacheEntryType::FILE_INFO) {
@@ -2272,6 +2323,10 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
         } else {
             MALFORMED_DISK_CACHE;
         }
+    }
+
+    if (!pl_cache.CheckEnd(curr.Position(), curr.Header().entry_size)) {
+        MALFORMED_DISK_CACHE;
     }
 
     if (without_vertex_shader + without_fragment_shader + without_geometry_shader != 0) {

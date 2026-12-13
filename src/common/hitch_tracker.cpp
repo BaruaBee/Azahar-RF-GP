@@ -227,6 +227,8 @@ struct FrameSample {
     u32 id;
     Clock::time_point shown;
     Nanos interval;
+    Nanos pipeline_wait;
+    Nanos gpu_wait;
     u32 vblanks;
     bool hitch;
     u8 cause;
@@ -520,6 +522,8 @@ std::string FinishFrame(ThreadState& ts, u32 id, Clock::time_point now) {
         .id = id,
         .shown = now,
         .interval = ts.frame_wall,
+        .pipeline_wait = ts.frame_pipeline_stall,
+        .gpu_wait = ts.frame_times[Index(Category::GpuWait)],
         .vblanks = ts.frame_vblanks,
         .hitch = false,
         .cause = CAUSE_UNKNOWN,
@@ -666,6 +670,41 @@ std::string FinishScreenFrame(u32 game_frame, u32 next_game_frame, Nanos duratio
             ToMs(latency), ToMs(margin));
     }
     return log_line;
+}
+
+struct FrameWindow {
+    std::array<Nanos, 120> intervals{};
+    std::size_t count{};
+    std::size_t over_50ms{};
+    Nanos peak_pipeline{};
+    Nanos peak_gpu{};
+
+    Nanos Percentile(std::size_t percent) const {
+        return count ? intervals[(count * percent + 99) / 100 - 1] : 0;
+    }
+};
+
+// Called only when producing a hitch summary. The ring is newest first.
+FrameWindow RecentFrames(const Ring<FrameSample, 256>& frames, Clock::time_point now) {
+    FrameWindow window;
+    auto newer = now;
+    for (std::size_t i = 0; i < std::min(frames.Size(), window.intervals.size()); ++i) {
+        const auto& frame = frames[i];
+        if (now - frame.shown > SUMMARY_INTERVAL ||
+            newer - frame.shown >= std::chrono::nanoseconds{DISCONTINUITY}) {
+            break;
+        }
+        newer = frame.shown;
+        if (frame.interval <= 0) {
+            continue;
+        }
+        window.intervals[window.count++] = frame.interval;
+        window.over_50ms += frame.interval > 50 * MS;
+        window.peak_pipeline = std::max(window.peak_pipeline, frame.pipeline_wait);
+        window.peak_gpu = std::max(window.peak_gpu, frame.gpu_wait);
+    }
+    std::sort(window.intervals.begin(), window.intervals.begin() + window.count);
+    return window;
 }
 
 /// Summary of recent hitches. The mutex of the shared state must be held.
@@ -840,6 +879,13 @@ std::string Summarize(Clock::time_point now) {
     fmt::format_to(out, "\nemu {} fps, vblank {:.1f} +-{:.1f} ms (max {:.1f}): {}", game_frames,
                    wall_mean, wall_jitter, ToMs(wall_max),
                    Breakdown(sums, static_cast<double>(vblank_count)));
+    const auto window = RecentFrames(shared.frames, now);
+    if (window.count) {
+        fmt::format_to(out, "\nPerf3 {}f P95 {:.1f} P99 {:.1f} ms >50ms {} | peak wait ms: "
+                            "pipeline {:.1f} GPU {:.1f}",
+                       window.count, ToMs(window.Percentile(95)), ToMs(window.Percentile(99)),
+                       window.over_50ms, ToMs(window.peak_pipeline), ToMs(window.peak_gpu));
+    }
 
     // The emulated system: how much of its own time each of its cores was busy for
     std::array<u32, GUEST_CORES> load_sums{};
