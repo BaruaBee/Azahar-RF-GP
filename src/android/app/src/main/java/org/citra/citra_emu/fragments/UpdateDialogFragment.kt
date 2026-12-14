@@ -24,6 +24,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.launch
 import org.citra.citra_emu.R
 import org.citra.citra_emu.databinding.DialogUpdateBinding
+import org.citra.citra_emu.features.updatechecker.GpRelease
 import org.citra.citra_emu.features.updatechecker.UpdateChecker
 import org.citra.citra_emu.features.updatechecker.UpdateChecker.Download
 import org.citra.citra_emu.utils.BuildUtil
@@ -38,7 +39,7 @@ class UpdateDialogFragment : DialogFragment() {
     private var _binding: DialogUpdateBinding? = null
     private val binding get() = _binding!!
 
-    private var release: UpdateChecker.Release? = null
+    private var release: GpRelease? = null
 
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
         BuildUtil.assertNotGooglePlay()
@@ -138,7 +139,8 @@ class UpdateDialogFragment : DialogFragment() {
         val binding = _binding ?: return
         val positive = dialog.getButton(DialogInterface.BUTTON_POSITIVE) ?: return
         val negative = dialog.getButton(DialogInterface.BUTTON_NEGATIVE) ?: return
-        val running = state is Download.Running
+        val running = state is Download.Running || state == Download.Committing
+        negative.isEnabled = state != Download.Committing
         isCancelable = !running
         binding.progressDownload.visibility = if (running) View.VISIBLE else View.GONE
         binding.textProgress.visibility = if (running) View.VISIBLE else View.GONE
@@ -168,6 +170,11 @@ class UpdateDialogFragment : DialogFragment() {
 
             is Download.Failed -> binding.textError.text =
                 getString(R.string.update_download_failed, state.reason)
+
+            Download.Committing -> {
+                binding.progressDownload.visibility = View.GONE
+                binding.textProgress.setText(R.string.update_preparing_install)
+            }
 
             Download.HandedOver -> dismissAllowingStateLoss()
 

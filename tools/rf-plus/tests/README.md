@@ -1,5 +1,10 @@
 # RF Plus 桌面回归测试
 
+## GP 1.0.3 · Android ARM64
+
+- 在仓库根目录运行 `python tools/rf-plus/tests/bundled_mods.py mods.cpp`，用 C++20 编译运行生成的文件，保留断言。测试从当前源码提取 MOD 匹配函数，用实际配置检查扩展头优先级、解压代码摘要匹配、变体和拒绝条件。
+- 用 Kotlin/JVM 一起编译 `src/android/app/src/main/java/org/citra/citra_emu/features/updatechecker/GpReleases.kt` 与本目录的 `GpReleasesTest.kt`。编译和运行时包含 Kotlin 标准库、kotlinx-serialization-core-jvm 和 kotlinx-serialization-json-jvm。运行 `org.citra.citra_emu.features.updatechecker.GpReleasesTestKt`，检查版本排序、双包选择、预发布开关与异常数据。可选参数为仅含截至 gp-v1.0.2a 公开发布记录的 GitHub Releases JSON 数组文件。
+
 ## GP 1.0.2a · Android ARM64
 
 在下方 Stability2 测试基础上增加会话切换和故障留档回归。启动编号在切换游戏时分配，迟到的停止请求必须与当前编号匹配。显示表面就绪、着色器进度、错误弹窗和退出回调均按会话判断。读档进入恢复阶段后若有致命错误，即使同时退出也要保留记录。

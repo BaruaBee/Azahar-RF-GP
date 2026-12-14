@@ -23,9 +23,16 @@ class UpdateInstallReceiver : BroadcastReceiver() {
         val status =
             intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         when (status) {
-            PackageInstaller.STATUS_PENDING_USER_ACTION ->
-                IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
-                    ?.let { context.startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                try {
+                    val prompt = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
+                    checkNotNull(prompt) { "No confirmation intent" }
+                    context.startActivity(prompt.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "Could not open the installer", e)
+                    Toast.makeText(context, R.string.update_installer_unavailable, Toast.LENGTH_LONG).show()
+                }
+            }
 
             PackageInstaller.STATUS_SUCCESS -> Log.i(TAG, "installed")
 

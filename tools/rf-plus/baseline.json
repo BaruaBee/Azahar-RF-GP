@@ -1,13 +1,20 @@
 {
-  "rf": "b36570a5ad88ab60a60714a3f1634e0df85a6371",
+  "rf": "32ffb27628b0f3085c206a00fd551c64c49893e8",
   "plus": "d9e6c5cb0b74d966a2ebcbd0e1f066ee5b85d256",
-  "upstreamTag": "b36570a5a-rc",
-  "upstreamApk": "https://github.com/rfandango/azahar-rf/releases/download/b36570a5a-rc/azahar-rf-b36570a5a-rc.apk",
-  "upstreamSha256": "bb401d8537f96c42dba3c0c88b6c6b06bc5e0e32b0353eb98e27309cc40e8f11",
-  "versionName": "1.0.2-gp-b36570a5a-vanilla",
+  "upstreamTag": "32ffb2762",
+  "upstreamApk": "https://github.com/rfandango/azahar-rf/releases/download/32ffb2762/azahar-rf-32ffb2762.apk",
+  "upstreamSha256": "c2a566d650d632815aa810524d252c78e90e940427eb626295639499d0adf000",
+  "versionName": "1.0.3-gp-32ffb2762-vanilla",
   "applicationId": "io.github.rfandango.azahar",
   "certificateSha256": "a40da80a59d170caa950cf15c18c454d47a39b26989d8b640ecd745ba71bf5dc",
-  "releaseTag": "gp-v1.0.2",
-  "versionCode": 34557146,
-  "releaseSha256": "fc6dff91c0700797ead18ca8a18d3f151557425063da80ea40dd8d37616f884e"
+  "releaseTag": "gp-v1.0.3",
+  "versionCode": 34564167,
+  "releaseSha256": "4b3c1be87017d8a485ed0809420cf117cd0591c89bcf2d06ff8183f97bd1fb7a",
+  "solo": {
+    "applicationId": "io.github.baruabee.azahar.gp",
+    "versionName": "1.0.3-gp-32ffb2762-solo",
+    "versionCode": 34564163,
+    "certificateSha256": "4256f3e3218b4facdabe87bebce03b0e54dad90414aeaf47f1fdd2950eba0235",
+    "releaseSha256": "acdef7018d521c0c7d4e5acd462d3f7760c24af15c95566d5c944da870a2b99e"
+  }
 }

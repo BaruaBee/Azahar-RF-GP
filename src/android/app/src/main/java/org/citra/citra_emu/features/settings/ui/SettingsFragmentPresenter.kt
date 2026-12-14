@@ -24,7 +24,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.citra.citra_emu.BuildConfig
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.R
@@ -303,7 +302,7 @@ class SettingsFragmentPresenter(
                     IntSetting.TURBO_LIMIT.defaultValue.toFloat()
                 )
             )
-            if (!BuildUtil.isGpStandalone) {
+            if (BuildUtil.supportsGpUpdates) {
                 add(
                     SwitchSetting(
                         editingSettings,
@@ -311,12 +310,9 @@ class SettingsFragmentPresenter(
                         R.string.check_for_updates,
                         R.string.check_for_updates_description,
                         BooleanSetting.CHECK_FOR_UPDATES.key,
-                        BooleanSetting.CHECK_FOR_UPDATES.defaultValue,
-                        isEnabled = !BuildConfig.DEBUG
+                        BooleanSetting.CHECK_FOR_UPDATES.defaultValue
                     )
                 )
-            }
-            if (BuildUtil.supportsRfUpdates) {
                 add(
                     SingleChoiceSetting(
                         editingSettings,
@@ -326,11 +322,7 @@ class SettingsFragmentPresenter(
                         R.array.updateCheckChannels,
                         R.array.updateCheckChannelsValues,
                         IntSetting.UPDATE_CHECK_CHANNEL.key,
-                        IntSetting.UPDATE_CHECK_CHANNEL.defaultValue,
-                        isEnabled = (
-                            !BuildConfig.DEBUG &&
-                                editingSettings.get(BooleanSetting.CHECK_FOR_UPDATES)
-                            )
+                        IntSetting.UPDATE_CHECK_CHANNEL.defaultValue
                     )
                 )
             }

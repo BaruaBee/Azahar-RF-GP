@@ -210,7 +210,7 @@ class HomeSettingsFragment : Fragment() {
                 R.drawable.ic_palette,
                 { SettingsActivity.launch(requireContext(), CitraSettings.SECTION_THEME, "") }
             ),
-            if (!BuildUtil.supportsRfUpdates) {
+            if (!BuildUtil.supportsGpUpdates) {
                 null
             } else {
                 HomeSetting(
@@ -245,7 +245,7 @@ class HomeSettingsFragment : Fragment() {
             )
         }
 
-        if (BuildUtil.supportsRfUpdates) {
+        if (BuildUtil.supportsGpUpdates) {
             viewLifecycleOwner.lifecycleScope.launch {
                 viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     combine(UpdateChecker.available, UpdateChecker.checking) { release, checking ->
@@ -278,7 +278,7 @@ class HomeSettingsFragment : Fragment() {
         val context = requireContext().applicationContext
         viewLifecycleOwner.lifecycleScope.launch {
             try {
-                if (UpdateChecker.check(context) != null) {
+                if (UpdateChecker.check() != null) {
                     UpdateDialogFragment.showIfNotShown(requireActivity().supportFragmentManager)
                 } else {
                     Toast.makeText(

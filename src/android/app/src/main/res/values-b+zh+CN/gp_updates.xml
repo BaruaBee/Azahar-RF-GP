@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="check_for_updates">检查更新</string>
+    <string name="check_for_updates_description">启动时检查 GP 更新，只提示与当前安装包匹配的版本。</string>
+    <string name="update_check_channel">更新通道</string>
+    <string name="update_check_channel_description">默认只检查正式版。选择预发布版后，也会收到测试版本的通知。</string>
+    <string name="update_check_channel_stable">仅正式版</string>
+    <string name="update_check_channel_prerelease">正式版和预发布版</string>
+    <string name="update_home_description">从 GP 的 GitHub 仓库检查当前版本的更新。</string>
+    <string name="update_checking">正在检查更新…</string>
+    <string name="update_title">发现新版本 %1$s %2$s</string>
+    <string name="update_title_candidate">发现预发布版 %1$s %2$s</string>
+    <string name="update_installed">当前版本为 %1$s %2$s</string>
+    <string name="update_candidate_label">预发布版仍在测试中，建议先备份存档。</string>
+    <string name="update_candidate_warning_title">安装预发布版？</string>
+    <string name="update_candidate_warning">%1$s %2$s 仍在测试中，可能存在影响游戏运行的问题。安装后通常无法直接覆盖装回旧版。</string>
+    <string name="update_candidate_install">继续安装</string>
+    <string name="update_no_notes">暂无更新说明。</string>
+    <string name="update_download">下载并安装</string>
+    <string name="update_later">稍后再说</string>
+    <string name="update_retry">重试</string>
+    <string name="update_downloading">正在下载…</string>
+    <string name="update_preparing_install">正在打开系统安装界面…</string>
+    <string name="update_installer_unavailable">无法打开系统安装界面。请检查安装权限，或手动安装对应的 GP 更新包。</string>
+    <string name="update_check_again">可用版本或更新通道已改变，请关闭弹窗后重新检查更新。</string>
+    <string name="update_downloading_size">正在下载… %1$d%%（%2$s / %3$s）</string>
+    <string name="update_download_failed">下载失败，%1$s</string>
+    <string name="update_install_failed">安装失败，%1$s</string>
+    <string name="update_none">%1$s %2$s 暂无可用更新。</string>
+    <string name="update_check_failed">检查更新失败，%1$s</string>
+    <string name="update_error_other_file">安装包与发布信息不符</string>
+    <string name="update_error_not_an_app">无法识别安装包</string>
+    <string name="update_error_other_app">下载的包名 %1$s 与当前应用不符</string>
+    <string name="update_error_other_key">安装包签名与当前应用不符</string>
+    <string name="update_error_not_newer">安装包的内部版本号未高于当前版本</string>
+</resources>

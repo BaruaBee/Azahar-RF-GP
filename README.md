@@ -1,12 +1,21 @@
 # Azahar-RF-GP
 
-**1.0.2 · Android 10+ · ARM64 · Vulkan**
+**1.0.3 正式版 · Android 10+ · ARM64 · Vulkan**
 
-[下载 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.0.2/Azahar-RF-GP-1.0.2-arm64.apk) · [发布说明与校验文件](https://github.com/BaruaBee/Azahar-RF-GP/releases/tag/gp-v1.0.2) · [与原版 RF 对比](https://github.com/BaruaBee/Azahar-RF-GP/compare/b36570a5ad88ab60a60714a3f1634e0df85a6371...gp-v1.0.2) · [构建指南](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.2/tools/rf-plus/BUILD.md) · [回归测试](https://github.com/BaruaBee/Azahar-RF-GP/tree/gp-v1.0.2/tools/rf-plus/tests)
+[普通版 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.0.3/Azahar-RF-GP-1.0.3-arm64.apk) · [Solo 独立版 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.0.3/Azahar-RF-GP-1.0.3-Solo-arm64.apk) · [SHA-256](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.0.3/GP-1.0.3-SHA256SUMS.txt)
+
+[已发布版本和校验文件](https://github.com/BaruaBee/Azahar-RF-GP/releases) · [构建指南](tools/rf-plus/BUILD.md) · [回归测试](tools/rf-plus/tests)
 
 Azahar-RF-GP 是 [Azahar RF](https://github.com/rfandango/azahar-rf) 的非官方 Android fork。1.0.0 从 Stability1 整理而来，接替原来的 RF Plus 性能实验版。首版集中处理三个日常问题，分别是首次进入新场景时的着色器卡顿、双屏渲染的额外开销，以及覆盖安装中断后的数据恢复。
 
-> **升级前请先在游戏内保存进度，并备份整个用户目录。** 本包沿用旧版 AOSP 公开测试签名，持有公开密钥材料的第三方也能签出同证书 APK。请从本仓库 Releases 下载并核对 SHA-256。
+> **升级前请先在游戏内保存进度，并备份整个用户目录。** 普通版沿用 AOSP 公开测试签名，第三方也能签出同证书 APK。Solo 使用独立签名。请从本仓库 Releases 下载并核对 SHA-256。
+
+## 1.0.3 更新内容
+
+- 同步 [RF 32ffb2762](https://github.com/rfandango/azahar-rf/releases/tag/32ffb2762)。内置 MOD 优先匹配扩展头，未匹配时再核对解压后的游戏代码，改善不同封装格式的补丁识别。修改过游戏程序的汉化版仍可能无法匹配。
+- 普通版与 Solo 各自检查本仓库的同系列更新。通过「通用 → 更新通道」选择是否接收预发布版，默认只检查正式版。保留用户已有的通道设置。旧版需要先手动升级一次。
+- 关闭启动检查后仍可手动选择通道。交给系统安装器前可以取消，取消时释放未提交的安装会话。无法确认安装包签名时停止安装。
+- 保留 1.0.2a 在游戏启动、切换和即时读档异常处理方面的改动。
 
 ## 1.0.2 更新内容
 
@@ -32,9 +41,9 @@ Azahar-RF-GP 是 [Azahar RF](https://github.com/rfandango/azahar-rf) 的非官�
 
 | 分支 | 内容 |
 | --- | --- |
-| [performance](https://github.com/BaruaBee/Azahar-RF-GP/tree/performance) | GP 的开发分支。要复现 1.0.2，请检出 [gp-v1.0.2](https://github.com/BaruaBee/Azahar-RF-GP/tree/gp-v1.0.2)。 |
+| [performance](https://github.com/BaruaBee/Azahar-RF-GP/tree/performance) | GP 的开发分支。1.0.3 的源码见 [gp-v1.0.3](https://github.com/BaruaBee/Azahar-RF-GP/tree/gp-v1.0.3)。 |
 | [main](https://github.com/BaruaBee/Azahar-RF-GP/tree/main) | 保留 [Compat2](https://github.com/BaruaBee/Azahar-RF-Plus-Compat2/releases/tag/compat2-settings-b36570a5a) 的代码和 RF 性能策略，适合做兼容性对照。 |
-| [upstream-rf](https://github.com/BaruaBee/Azahar-RF-GP/tree/upstream-rf) | 本次比对的 RF 原始提交 `b36570a5a`，对应 [b36570a5a-rc](https://github.com/rfandango/azahar-rf/releases/tag/b36570a5a-rc)。 |
+| [upstream-rf](https://github.com/BaruaBee/Azahar-RF-GP/tree/upstream-rf) | 早期性能对照使用的 RF 原始提交 `b36570a5a`。1.0.3 已同步 RF 正式版 `32ffb2762` 的增量。 |
 
 ## 相对原版 RF 的改动
 
@@ -120,19 +129,15 @@ RF 已有异步编译与磁盘缓存。GP 调整了任务顺序、等待方式�
 
 ## 安装与构建
 
-包名 `io.github.rfandango.azahar`，本次发布的 versionCode 为 `34557146`。同包名、同签名且版本号允许时可以覆盖更新 GP 1.0.0、1.0.1 和本项目的 Installer 2.3 测试包。同一 Android 用户下无法并排安装，降级通常会被系统拒绝。若提示签名冲突，请先核对来源并备份，避免直接卸载。应用内更新检查仍指向 RF 上游，GP 更新请看 [Releases](https://github.com/BaruaBee/Azahar-RF-GP/releases)。
+普通版包名为 `io.github.rfandango.azahar`，Solo 为 `io.github.baruabee.azahar.gp`。请下载与原安装版本对应的 APK。若同时使用两种版本，请给 Solo 分配单独的用户目录。系统通常拒绝降级，若提示签名冲突，请先核对来源并备份，避免直接卸载。
 
 ```powershell
-Get-FileHash .\Azahar-RF-GP-1.0.2-arm64.apk -Algorithm SHA256
+Get-FileHash .\Azahar-RF-GP-1.0.3*arm64.apk -Algorithm SHA256
 ```
 
-本次 APK 的 SHA-256 为 `fc6dff91c0700797ead18ca8a18d3f151557425063da80ea40dd8d37616f884e`。自行编译时版本号与签名可能不同。
+两个发行包的内部版本号、签名证书和文件摘要见[版本与依赖清单](tools/rf-plus/baseline.json)。为延续此前的即时存档兼容性，发行包沿用了 1.0.2a 的原生核心修订标识 `b36570a5a`。自行编译时版本号、核心修订标识与签名可能不同。
 
-```sh
-git clone --recursive --branch gp-v1.0.2 https://github.com/BaruaBee/Azahar-RF-GP.git
-```
-
-[构建和同步上游](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.2/tools/rf-plus/BUILD.md) · [版本与依赖清单](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.2/tools/rf-plus/baseline.json) · [RF 原始说明](README-RF.md)
+[构建和同步上游](tools/rf-plus/BUILD.md) · [RF 原始说明](README-RF.md)
 
 ## 来源与许可
 
