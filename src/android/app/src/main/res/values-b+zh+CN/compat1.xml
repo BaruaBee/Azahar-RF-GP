@@ -6,4 +6,8 @@
     <string name="compat_driver_error">图形驱动返回错误。请重启游戏或尝试其他 Vulkan 驱动。</string>
     <string name="compat_normal_log">模拟器常规日志</string>
     <string name="compat_saved_log">异常或中断记录 · %1$tF %1$tT</string>
+    <string name="stability_graphics_init">Vulkan 初始化失败。请检查图形设备和驱动设置，或尝试系统默认驱动。</string>
+    <string name="stability_host_memory">模拟器无法分配所需内存。请尝试关闭其他应用，或降低分辨率倍率。</string>
+    <string name="stability_host_system">系统操作失败。请在「选项 → 分享日志文件」中查看本次记录。</string>
+    <string name="stability_runtime">模拟运行异常结束。可通过「选项 → 分享日志文件」导出本次记录。</string>
 </resources>

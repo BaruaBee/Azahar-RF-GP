@@ -46,6 +46,7 @@
 #endif
 #include "core/cheats/cheats.h"
 #include "core/core.h"
+#include "core/running_title.h"
 #include "core/core_timing.h"
 #include "core/dumping/backend.h"
 #include "core/file_sys/ncch_container.h"
@@ -779,6 +780,7 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
                   static_cast<u32>(load_result));
     }
 
+    running_title_id.store(title_id);
     cheat_engine.LoadCheatFile(title_id);
     cheat_engine.Connect(process->process_id);
 
@@ -1189,6 +1191,7 @@ void System::Shutdown(bool is_deserializing) {
         GDBStub::Shutdown();
 #endif
         perf_stats.reset();
+        running_title_id.store(0);
         app_loader.reset();
     }
     archive_manager.reset();

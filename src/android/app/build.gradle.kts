@@ -22,6 +22,8 @@ plugins {
  */
 val autoVersion = (((System.currentTimeMillis() / 1000) - 1451606400) / 10).toInt()
 val abiFilter = listOf("arm64-v8a")
+// Optional side-by-side APK. The Java/JNI namespace and vanilla storage API stay unchanged.
+val gpStandalone = providers.gradleProperty("gpStandalone").orNull == "true"
 
 val downloadedJniLibsPath = "${layout.buildDirectory.get().asFile.path}/downloadedJniLibs"
 
@@ -79,8 +81,8 @@ android {
         applicationId = "org.azahar_emu.azahar"
         minSdk = 29
         targetSdk = 37
-        versionCode = maxOf(34557074, autoVersion)
-        versionName = "1.0.2-gp-b36570a5a"
+        versionCode = maxOf(34562858, autoVersion)
+        versionName = "1.0.2a-gp-b36570a5a"
 
         ndk {
             //noinspection ChromeOsAbiSupport
@@ -229,10 +231,8 @@ android {
         register("vanilla") {
             isDefault = true
             dimension = "version"
-            versionNameSuffix = "-vanilla"
-            // This is a personal fork: a package name of its own, so that it installs alongside
-            // Azahar (org.azahar_emu.azahar). Its name is in src/vanilla/res.
-            applicationId = "io.github.rfandango.azahar"
+            versionNameSuffix = if (gpStandalone) "-solo" else "-vanilla"
+            applicationId = if (gpStandalone) "io.github.baruabee.azahar.gp" else "io.github.rfandango.azahar"
         }
         register("googlePlay") {
             dimension = "version"
@@ -249,6 +249,9 @@ android {
     }
 
     sourceSets {
+        if (gpStandalone) {
+            maybeCreate("vanillaRelease").res.srcDir("src/gpStandalone/res")
+        }
         named("main") {
             // Set up path for downloaded native libraries
             if (project.hasProperty("prebuiltCore")) {

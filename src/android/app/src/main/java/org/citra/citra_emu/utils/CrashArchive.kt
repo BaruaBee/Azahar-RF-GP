@@ -40,7 +40,14 @@ internal class CrashArchive(private val dir: File) {
         save(when (error) {
             1001 -> "Vulkan device lost"
             1002 -> "Vulkan capacity or allocation failure"
-            else -> "graphics driver error"
+            1003 -> "graphics driver error"
+            1004 -> "Vulkan initialization failed"
+            1005 -> "host memory allocation failed"
+            1006 -> "host system error"
+            1007 -> "emulation runtime error"
+            1101 -> "savestate restore failed after teardown"
+            1102 -> "fatal emulation core error"
+            else -> "unclassified error $error"
         }, open)
     }
 

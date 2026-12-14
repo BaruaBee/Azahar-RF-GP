@@ -60,6 +60,8 @@ import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.EmulationNavigationDirections
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.utils.CrashLogs
+import org.citra.citra_emu.utils.SessionExit
+import org.citra.citra_emu.utils.EmulationSession
 import org.citra.citra_emu.R
 import org.citra.citra_emu.activities.EmulationActivity
 import org.citra.citra_emu.databinding.DialogCheckboxBinding
@@ -123,9 +125,7 @@ class EmulationFragment :
 
     override fun onAttach(context: Context) {
         super.onAttach(context)
-        if (context is EmulationActivity) {
-            NativeLibrary.setEmulationActivity(context)
-        } else {
+        if (context !is EmulationActivity) {
             throw IllegalStateException("EmulationFragment must have EmulationActivity parent")
         }
     }
@@ -175,7 +175,9 @@ class EmulationFragment :
             requireActivity().intent.getIntExtra("loadStateSlot", -1)
         }
         pendingStartupLoadNotice = initialLoadStateSlot >= 0
-        emulationState = EmulationState(launchPath, game.titleId, initialLoadStateSlot)
+        emulationState = EmulationState(
+            launchPath, game.titleId, initialLoadStateSlot, emulationActivity.sessionForGame()
+        )
         screenAdjustmentUtil =
             ScreenAdjustmentUtil(
                 requireContext(),
@@ -583,7 +585,7 @@ class EmulationFragment :
     }
 
     override fun onPause() {
-        if (NativeLibrary.isRunning()) {
+        if (::emulationState.isInitialized && NativeLibrary.isRunning()) {
             emulationState.pause()
         }
         super.onPause()
@@ -595,13 +597,6 @@ class EmulationFragment :
         hitchOverlayUpdater?.let { perfStatsUpdateHandler.removeCallbacks(it) }
         hitchOverlayUpdater = null
         super.onDestroyView()
-    }
-
-    override fun onDetach() {
-        if (!isRemoving) {
-            NativeLibrary.clearEmulationActivity()
-        }
-        super.onDetach()
     }
 
     override fun onDestroy() {
@@ -1822,7 +1817,8 @@ class EmulationFragment :
     private class EmulationState(
         private val gamePath: String,
         private val titleId: Long,
-        private var startupLoadStateSlot: Int = -1
+        private var startupLoadStateSlot: Int,
+        private val owner: EmulationSession
     ) {
         private var state: State
         private var surface: Surface? = null
@@ -1853,13 +1849,16 @@ class EmulationFragment :
                 Log.debug("[EmulationFragment] Stopping emulation.")
             }
             state = State.STOPPED
-            NativeLibrary.stopEmulation()
-            EmulationActivity.processGame = null
+            if (owner.active) {
+                NativeLibrary.endSession(owner)
+                EmulationActivity.processGame = null
+            }
         }
 
         // State changing methods
         @Synchronized
         fun pause() {
+            if (!owner.active) return
             if (state != State.PAUSED) {
                 state = State.PAUSED
                 Log.debug("[EmulationFragment] Pausing emulation.")
@@ -1873,6 +1872,7 @@ class EmulationFragment :
 
         @Synchronized
         fun unpause() {
+            if (!owner.active) return
             if (state != State.RUNNING) {
                 state = State.RUNNING
                 Log.debug("[EmulationFragment] Unpausing emulation.")
@@ -1886,6 +1886,7 @@ class EmulationFragment :
 
         @Synchronized
         fun run(isActivityRecreated: Boolean) {
+            if (!owner.active) return
             if (isActivityRecreated) {
                 if (NativeLibrary.isRunning()) {
                     state = State.PAUSED
@@ -1903,6 +1904,7 @@ class EmulationFragment :
         // Surface callbacks
         @Synchronized
         fun newSurface(surface: Surface?) {
+            if (!owner.active) return
             this.surface = surface
             if (this.surface != null) {
                 runWithValidSurface()
@@ -1911,6 +1913,12 @@ class EmulationFragment :
 
         @Synchronized
         fun clearSurface() {
+            // Late destruction of A's SurfaceView must not detach B's native window.
+            if (surfaceOwner !== this) {
+                surface = null
+                return
+            }
+            surfaceOwner = null
             if (surface == null) {
                 Log.warning("[EmulationFragment] clearSurface called, but surface already null.")
             } else {
@@ -1928,30 +1936,48 @@ class EmulationFragment :
                     }
 
                     else -> {
-                        Log.warning("[EmulationFragment] Surface cleared while emulation stopped.")
+                        NativeLibrary.surfaceDestroyed()
                     }
                 }
             }
         }
 
         private fun runWithValidSurface() {
+            if (!owner.active) return
+            surfaceOwner = this
             NativeLibrary.surfaceChanged(surface!!)
             when (state) {
                 State.STOPPED -> {
+                    if (!owner.claimWorker()) {
+                        state = State.PAUSED
+                        if (NativeLibrary.isRunning()) unpause()
+                        return
+                    }
                     TurboHelper.setTurboEnabled(false, false)
                     val slotToLoad = startupLoadStateSlot
                     startupLoadStateSlot = -1
+                    val launch = owner.id
                     Thread({
                         Log.debug("[EmulationFragment] Starting emulation thread.")
                         // The worker shares this read lock, so a launch can still interrupt staging.
                         val directory = CiaQueue.directoryLock.readLock()
                         directory.lock()
                         try {
-                            NativeLibrary.setStartupLoadStateSlot(slotToLoad)
-                            val session = CrashLogs.begin(titleId)
-                            val fault = NativeLibrary.run(gamePath)
-                            CrashLogs.finish(session, fault)
-                            if (fault != 0) NativeLibrary.exitEmulationActivity(fault)
+                            // Serialize the marker too. A replacement game must not overwrite
+                            // the old marker until native shutdown and its log snapshot finish.
+                            synchronized(sessionLock) {
+                                if (!owner.active) return@synchronized
+                                val session = CrashLogs.begin(titleId)
+                                val result = NativeLibrary.run(gamePath, launch, slotToLoad)
+                                val exit = SessionExit(result, NativeLibrary.CoreError.ShutdownRequested.value)
+                                CrashLogs.finish(session, exit.diagnostic)
+                                if (exit.activityResult != 0) {
+                                    Handler(Looper.getMainLooper()).post {
+                                        owner.queueExit(exit.activityResult)
+                                        NativeLibrary.deliverSessionEvents(owner)
+                                    }
+                                }
+                            }
                         } finally {
                             directory.unlock()
                         }
@@ -1980,6 +2006,10 @@ class EmulationFragment :
     }
 
     companion object {
+        private val sessionLock = Any()
+
+        // Surface callbacks are dispatched on the main thread.
+        private var surfaceOwner: EmulationState? = null
         private val perfStatsUpdateHandler = Handler(Looper.myLooper()!!)
     }
 }

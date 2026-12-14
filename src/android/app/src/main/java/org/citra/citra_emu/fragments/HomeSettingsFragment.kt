@@ -210,7 +210,7 @@ class HomeSettingsFragment : Fragment() {
                 R.drawable.ic_palette,
                 { SettingsActivity.launch(requireContext(), CitraSettings.SECTION_THEME, "") }
             ),
-            if (BuildUtil.isGooglePlayBuild) {
+            if (!BuildUtil.supportsRfUpdates) {
                 null
             } else {
                 HomeSetting(
@@ -245,7 +245,7 @@ class HomeSettingsFragment : Fragment() {
             )
         }
 
-        if (!BuildUtil.isGooglePlayBuild) {
+        if (BuildUtil.supportsRfUpdates) {
             viewLifecycleOwner.lifecycleScope.launch {
                 viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     combine(UpdateChecker.available, UpdateChecker.checking) { release, checking ->

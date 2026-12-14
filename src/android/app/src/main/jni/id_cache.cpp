@@ -187,7 +187,7 @@ jint JNI_OnLoad(JavaVM* vm, void* reserved) {
     s_native_library_class = reinterpret_cast<jclass>(env->NewGlobalRef(native_library_class));
     s_on_core_error = env->GetStaticMethodID(
         s_native_library_class, "onCoreError",
-        "(Lorg/citra/citra_emu/NativeLibrary$CoreError;Ljava/lang/String;)Z");
+        "(JLorg/citra/citra_emu/NativeLibrary$CoreError;Ljava/lang/String;)Z");
     s_exit_emulation_activity =
         env->GetStaticMethodID(s_native_library_class, "exitEmulationActivity", "(I)V");
     s_request_camera_permission =
@@ -219,7 +219,7 @@ jint JNI_OnLoad(JavaVM* vm, void* reserved) {
         env->FindClass("org/citra/citra_emu/utils/DiskShaderCacheProgress$LoadCallbackStage");
     s_disk_cache_load_progress =
         env->GetStaticMethodID(s_disk_cache_progress_class, "loadProgress",
-                               "(Lorg/citra/citra_emu/utils/"
+                               "(JLorg/citra/citra_emu/utils/"
                                "DiskShaderCacheProgress$LoadCallbackStage;IILjava/lang/String;)V");
     s_compress_progress_method =
         env->GetStaticMethodID(s_native_library_class, "onCompressProgress", "(JJ)V");

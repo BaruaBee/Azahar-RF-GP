@@ -43,6 +43,8 @@
 #include "common/thread.h"
 #include "common/trace_markers.h"
 #include "core/core.h"
+#include "core/running_title.h"
+#include "launch_control.h"
 #include "core/file_sys/bundled_mods.h"
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/camera/factory.h"
@@ -111,7 +113,9 @@ std::unique_ptr<EmuWindow_Android> secondary_window;
 std::unique_ptr<PlayTime::PlayTimeManager> play_time_manager;
 jlong ptm_current_title_id = std::numeric_limits<jlong>::max(); // Arbitrary default value
 
-std::atomic<bool> stop_run{true};
+LaunchControl launches;
+auto& stop_run = launches.stopped;
+struct LaunchCancelled {};
 static std::mutex title_gate;
 static std::mutex publication_gate;
 static std::atomic_uint game_requests{};
@@ -129,7 +133,6 @@ static bool RecoverTitles() {
     return !cia_recovery_needed;
 }
 std::atomic<bool> pause_emulation{false};
-std::atomic<int> startup_load_state_slot{-1};
 
 std::mutex paused_mutex;
 std::mutex running_mutex;
@@ -183,18 +186,22 @@ static jobject ToJavaCoreError(Core::System::ResultStatus result) {
                                                 "Lorg/citra/citra_emu/NativeLibrary$CoreError;"));
 }
 
-static bool HandleCoreError(Core::System::ResultStatus result, const std::string& details) {
+static bool HandleCoreError(LaunchControl::Ticket ticket, Core::System::ResultStatus result,
+                            const std::string& details) {
     JNIEnv* env = IDCache::GetEnvForThread();
     return env->CallStaticBooleanMethod(IDCache::GetNativeLibraryClass(), IDCache::GetOnCoreError(),
-                                        ToJavaCoreError(result),
+                                        static_cast<jlong>(ticket), ToJavaCoreError(result),
                                         env->NewStringUTF(details.c_str())) != JNI_FALSE;
 }
 
-static void LoadDiskCacheProgress(VideoCore::LoadCallbackStage stage, int progress, int max,
-                                  const std::string& object) {
+static void LoadDiskCacheProgress(LaunchControl::Ticket ticket, VideoCore::LoadCallbackStage stage,
+                                  int progress, int max, const std::string& object) {
+    if (!launches.Current(ticket)) {
+        return;
+    }
     JNIEnv* env = IDCache::GetEnvForThread();
     env->CallStaticVoidMethod(IDCache::GetDiskCacheProgressClass(),
-                              IDCache::GetDiskCacheLoadProgress(),
+                              IDCache::GetDiskCacheLoadProgress(), static_cast<jlong>(ticket),
                               IDCache::GetJavaLoadCallbackStage(stage), static_cast<jint>(progress),
                               static_cast<jint>(max), env->NewStringUTF(object.c_str()));
 }
@@ -216,8 +223,10 @@ static void PresentLoop(std::stop_token stop_token) {
             secondary_window->TryPresenting();
         }
     }
+    window->StopPresenting();
     window->DonePresenting();
     if (secondary_window) {
+        secondary_window->StopPresenting();
         secondary_window->DonePresenting();
     }
 }
@@ -258,10 +267,10 @@ static bool CheckMicPermission() {
                                                                IDCache::GetRequestMicPermission());
 }
 
-static void WaitForEmulationSurfaces(std::unique_lock<std::recursive_mutex>& surface_lock) {
-    surface_cv.wait_for(surface_lock, std::chrono::seconds(2),
-                        [] { return s_secondary_surface != nullptr; });
-    surface_cv.wait(surface_lock, [] { return s_surface != nullptr; });
+static void WakeStoppedLaunch() {
+    pause_emulation = false;
+    running_cv.notify_all();
+    surface_cv.notify_all();
 }
 
 namespace Font1 = Service::APT::FontOverride;
@@ -301,7 +310,8 @@ static Font1::Bytes ReadFont(bool imported) {
     return font;
 }
 
-static Core::System::ResultStatus RunCitra(const std::string& filepath) {
+static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchControl::Ticket ticket,
+                                           int startup_slot, jint& diagnostic) {
     Common::Checked::SetRole(Common::Checked::Role::Emulation);
     // Citra core only supports a single running instance
     std::scoped_lock lock(running_mutex);
@@ -327,32 +337,29 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
     // s_surface/s_secondary_surface while they're still being used.
     std::unique_lock<std::recursive_mutex> surface_lock(surface_mutex);
 
-    WaitForEmulationSurfaces(surface_lock);
+    const auto secondary_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    if (!launches.WaitForSurface(ticket, surface_cv, surface_lock,
+                                 [] { return s_secondary_surface != nullptr; }, secondary_deadline) ||
+        !launches.WaitForSurface(ticket, surface_cv, surface_lock,
+                                 [] { return s_surface != nullptr; })) {
+        return Core::System::ResultStatus::Success;
+    }
 
-    // We also need to lock the surface mutex when System::Init() is called.
-    // This is because save state saving and loading may call System::Init
-    // on its own which does GPU reinitialization.
-    // This is why a recursive mutex is needed, as System::Load() also calls
-    // System::Init() which in this RunCitra() function would result in a deadlock.
-    system.RegisterOnInitCallback([](bool init_start) {
+    // System::Init installs its exit guard only after the start callback succeeds.
+    // On cancellation the local lock must release itself, even on a state reload.
+    system.RegisterOnInitCallback([ticket](bool init_start) {
         if (init_start) {
-            surface_mutex.lock();
-            // A savestate load re-enters here later, well after surface_lock in RunCitra() has
-            // already been released. If a rotation destroyed s_surface just before this callback
-            // acquired the lock, wait here for surfaceChanged() to hand us a new one rather than
-            // proceeding into CreateSurface() with a null window. During the very first call
-            // (initial boot) this never actually blocks, since surfaceChanged/surfaceDestroyed
-            // cannot run concurrently here, this same thread still holds surface_lock above
-            // for the whole boot sequence.
-            if (!s_surface) {
-                std::unique_lock<std::recursive_mutex> wait_lock(surface_mutex, std::adopt_lock);
-                surface_cv.wait(wait_lock, [] { return s_surface != nullptr; });
-                wait_lock.release();
+            std::unique_lock lock{surface_mutex};
+            if (!launches.WaitForSurface(ticket, surface_cv, lock,
+                                         [] { return s_surface != nullptr; })) {
+                throw LaunchCancelled{};
             }
+            lock.release();
         } else {
             surface_mutex.unlock();
         }
     });
+    SCOPE_EXIT({ system.RegisterOnInitCallback({}); });
 
     EGLContext* shared_context;
 
@@ -365,7 +372,6 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
         if (pending_title && (status != Loader::ResultStatus::Success ||
                               !Service::AM::InstallTransaction::UnrelatedGame(pending_title, program_id)))
             return Core::System::ResultStatus::ErrorLoader;
-        system.RegisterAppLoaderEarly(app_loader);
     } else if (pending_title) {
         return Core::System::ResultStatus::ErrorLoader;
     }
@@ -383,6 +389,10 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
     system.ApplySettings();
     Settings::LogSettings();
 
+    SCOPE_EXIT({
+        stop_run = true;
+        TryShutdown();
+    });
     bool opengl_windows = false;
     switch (Settings::GetWorkingGraphicsAPI()) {
 #ifdef ENABLE_OPENGL
@@ -458,16 +468,10 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
     // (Dragon Quest VIII with a pack of 6763 files: 7.6 s, and the dialog at every start).
     system.LeaveCustomTexturesToFrontend();
 
-    // A failed renderer constructor can leave a partially initialized guest.
-    // Release it on unwinding, including before the game loop is reached.
-    bool run_started = false;
-    const int exceptions = std::uncaught_exceptions();
-    SCOPE_EXIT({
-        startup_load_state_slot.store(-1, std::memory_order_release);
-        if (std::uncaught_exceptions() > exceptions || system.IsPoweredOn() || run_started) {
-            TryShutdown();
-        }
-    });
+    if (!launches.Current(ticket)) {
+        return Core::System::ResultStatus::Success;
+    }
+    system.RegisterAppLoaderEarly(app_loader);
     const Core::System::ResultStatus load_result{
         system.Load(*window, filepath, secondary_window.get())};
 
@@ -475,33 +479,41 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
     surface_lock.unlock();
 
     if (load_result != Core::System::ResultStatus::Success) {
-        startup_load_state_slot.store(-1, std::memory_order_release);
         return load_result;
     }
 
     system.FindCustomTextures();
 
-    stop_run = false;
+    if (!launches.Activate(ticket)) {
+        return Core::System::ResultStatus::Success;
+    }
     pause_emulation = false;
 
-    LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0, "");
+    LoadDiskCacheProgress(ticket, VideoCore::LoadCallbackStage::Prepare, 0, 0, "");
 
     system.GPU().ApplyPerProgramSettings(program_id);
 
     std::unique_ptr<Frontend::GraphicsContext> cpu_context;
-    system.GPU().Renderer().Rasterizer()->LoadDefaultDiskResources(stop_run,
-                                                                   &LoadDiskCacheProgress);
+    system.GPU().Renderer().Rasterizer()->LoadDefaultDiskResources(
+        stop_run, [ticket](VideoCore::LoadCallbackStage stage, std::size_t progress,
+                           std::size_t max, const std::string& object) {
+            // The frontend sends the two boundary events itself, including on cache misses.
+            if (stage != VideoCore::LoadCallbackStage::Prepare &&
+                stage != VideoCore::LoadCallbackStage::Complete) {
+                LoadDiskCacheProgress(ticket, stage, progress, max, object);
+            }
+        });
+    if (!launches.Current(ticket)) {
+        return Core::System::ResultStatus::Success;
+    }
+    LoadDiskCacheProgress(ticket, VideoCore::LoadCallbackStage::Complete, 0, 0, "");
 
-    LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Complete, 0, 0, "");
-
-    run_started = true;
     if (opengl_windows) {
         present_thread = std::jthread(PresentLoop);
     }
 
     system.RegisterCoreLoopThreadId();
 
-    const int startup_slot = startup_load_state_slot.exchange(-1, std::memory_order_acq_rel);
     if (startup_slot >= 0 && Core::ValidStateRequest(startup_slot, false)) {
         LOG_INFO(Frontend, "Loading startup save state slot {}", startup_slot);
         system.SendSignal(Core::System::Signal::Load, static_cast<u32>(startup_slot));
@@ -511,6 +523,14 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
     while (!stop_run) {
         if (!pause_emulation) {
             const auto result = system.RunLoop();
+            // Preserve the failure even if Stop arrived during restore. Only UI delivery
+            // is cancelled. An ordinary stop never creates a crash report.
+            if (result == Core::System::ResultStatus::ErrorCoreExceptionRaised) [[unlikely]] {
+                diagnostic = system.GetStatusDetails() == "SaveFix1:restore_failed" ? 1101 : 1102;
+            }
+            if (stop_run) {
+                break;
+            }
             if (GpuFault::Failed()) [[unlikely]] {
                 LOG_ERROR(Frontend, "[Compat1] Ending graphics session title={:016X}", program_id);
                 return Core::System::ResultStatus::ShutdownRequested;
@@ -525,7 +545,7 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
                 if (handler) {
                     handler->DisableSensors();
                 }
-                if (!HandleCoreError(result, system.GetStatusDetails()) ||
+                if (!HandleCoreError(ticket, result, system.GetStatusDetails()) ||
                     result == Core::System::ResultStatus::ErrorCoreExceptionRaised) {
                     // Frontend requests us to abort, return a shutdown request.
                     return Core::System::ResultStatus::ShutdownRequested;
@@ -543,7 +563,10 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
 
             std::unique_lock pause_lock{paused_mutex};
             running_cv.wait(pause_lock, [] { return !pause_emulation || stop_run; });
-            window->PollEvents();
+            pause_lock.unlock();
+            if (!stop_run) {
+                window->PollEvents();
+            }
         }
     }
 
@@ -1058,20 +1081,18 @@ void Java_org_citra_citra_1emu_NativeLibrary_pauseEmulation([[maybe_unused]] JNI
     }
 }
 
-void Java_org_citra_citra_1emu_NativeLibrary_stopEmulation([[maybe_unused]] JNIEnv* env,
-                                                           [[maybe_unused]] jobject obj) {
-    if (stop_run.exchange(true)) {
-        // stop_run was already true
-        return;
+void Java_org_citra_citra_1emu_NativeLibrary_stopEmulation(JNIEnv*, jobject, jlong launch) {
+    std::lock_guard lock(paused_mutex);
+    if (launches.Cancel(static_cast<LaunchControl::Ticket>(launch))) {
+        WakeStoppedLaunch();
     }
-    pause_emulation = false;
-    if (window) {
-        window->StopPresenting();
-    }
-    if (secondary_window) {
-        secondary_window->StopPresenting();
-    }
-    running_cv.notify_all();
+}
+
+jlong Java_org_citra_citra_1emu_NativeLibrary_prepareLaunch(JNIEnv*, jobject) {
+    std::lock_guard lock(paused_mutex);
+    const auto ticket = launches.Interrupt();
+    WakeStoppedLaunch();
+    return static_cast<jlong>(ticket);
 }
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_isRunning([[maybe_unused]] JNIEnv* env,
@@ -1081,9 +1102,7 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_isRunning([[maybe_unused]] JNIE
 
 jlong Java_org_citra_citra_1emu_NativeLibrary_getRunningTitleId([[maybe_unused]] JNIEnv* env,
                                                                 [[maybe_unused]] jobject obj) {
-    u64 title_id{};
-    Core::System::GetInstance().GetAppLoader().ReadProgramId(title_id);
-    return static_cast<jlong>(title_id);
+    return static_cast<jlong>(Core::running_title_id.load());
 }
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_onGamePadEvent([[maybe_unused]] JNIEnv* env,
@@ -1210,11 +1229,7 @@ void Java_org_citra_citra_1emu_NativeLibrary_logUserDirectory(JNIEnv* env,
 void Java_org_citra_citra_1emu_NativeLibrary_reloadSettings([[maybe_unused]] JNIEnv* env,
                                                             [[maybe_unused]] jobject obj) {
     Core::System& system{Core::System::GetInstance()};
-    u64 program_id{};
-    if (system.IsPoweredOn()) {
-        system.GetAppLoader().ReadProgramId(program_id);
-    }
-    Config cfg(program_id);
+    Config cfg(Core::running_title_id.load());
     // Load game-specific settings overlay (if a game is running)
 
     if (multiplayer) {
@@ -1274,46 +1289,45 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_isShaderPresetSupported(
     return supported;
 }
 
-jint Java_org_citra_citra_1emu_NativeLibrary_run__Ljava_lang_String_2(JNIEnv* env,
-                                                                      [[maybe_unused]] jobject obj,
-                                                                      jstring j_path) {
-    const std::string path = GetJString(env, j_path);
-
-    if (!stop_run) {
-        stop_run = true;
-        running_cv.notify_all();
-    }
-
+jint Java_org_citra_citra_1emu_NativeLibrary_run(JNIEnv* env, jobject, jstring j_path, jlong launch,
+                                                 jint startup_slot) {
+    const auto ticket = static_cast<LaunchControl::Ticket>(launch);
     // A launch request interrupts staging at the next checkpoint. A publication
     // already in progress finishes or rolls back before the loader opens a title.
     ++game_requests;
     std::unique_lock title_lock{title_gate};
     --game_requests;
-    {
-        std::scoped_lock publish{publication_gate};
-        RecoverTitles();
+    if (!launches.Current(ticket)) {
+        return 0;
     }
-    const bool ready = !cia_recovery_needed || pending_title != 0;
-    GpuFault::reason.store(GpuFault::Reason::None);
+    jint diagnostic = 0;
     auto result = Core::System::ResultStatus::ErrorLoader;
-    if (ready) {
-        GpuFault::Guard("game launch or execution", [&] { result = RunCitra(path); });
-    }
+    GpuFault::reason.store(GpuFault::Reason::None);
+    GpuFault::Guard("game launch or execution", [&] {
+        const std::string path = GetJString(env, j_path);
+        {
+            std::scoped_lock publish{publication_gate};
+            RecoverTitles();
+        }
+        if (!cia_recovery_needed || pending_title != 0) {
+            try {
+                result = RunCitra(path, ticket, startup_slot, diagnostic);
+            } catch (const LaunchCancelled&) {
+                result = Core::System::ResultStatus::Success;
+            }
+        }
+    });
     const auto fault = GpuFault::reason.load();
     title_lock.unlock();
-    if (fault != GpuFault::Reason::None) {
+    if (fault != GpuFault::Reason::None || diagnostic) {
         Common::Log::Flush();
-        return static_cast<jint>(fault);
+        return fault != GpuFault::Reason::None ? static_cast<jint>(fault) : diagnostic;
     }
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     // The driver's log and what else was written for this game, to where the user finds it
     Common::Diagnostics::CollectFiles();
 #endif
-    if (result != Core::System::ResultStatus::Success) {
-        env->CallStaticVoidMethod(IDCache::GetNativeLibraryClass(),
-                                  IDCache::GetExitEmulationActivity(), static_cast<int>(result));
-    }
-    return 0;
+    return static_cast<jint>(result);
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_reloadCameraDevices([[maybe_unused]] JNIEnv* env,
@@ -1531,8 +1545,8 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfo(
         return nullptr;
     }
 
-    u64 title_id;
-    if (system.GetAppLoader().ReadProgramId(title_id) != Loader::ResultStatus::Success) {
+    const u64 title_id = Core::running_title_id.load();
+    if (!title_id) {
         return nullptr;
     }
 
@@ -1547,11 +1561,6 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfoForTitle(
     }
     const auto savestates = Core::ListSaveStates(static_cast<u64>(title_id), 0, true);
     return BuildSavestateInfoArray(env, savestates);
-}
-
-void Java_org_citra_citra_1emu_NativeLibrary_setStartupLoadStateSlot(
-    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj, jint slot) {
-    startup_load_state_slot.store(slot, std::memory_order_release);
 }
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_saveState([[maybe_unused]] JNIEnv* env,

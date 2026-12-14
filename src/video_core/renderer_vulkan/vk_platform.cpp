@@ -20,6 +20,7 @@
 #include <fmt/format.h>
 
 #include "common/assert.h"
+#include "common/gpu_fault.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
 #include "core/frontend/emu_window.h"
@@ -100,8 +101,10 @@ std::shared_ptr<Common::DynamicLibrary> OpenLibrary(
     [[maybe_unused]] Frontend::GraphicsContext* context) {
 #ifdef ANDROID
     // Android may override the Vulkan driver from the frontend.
-    if (auto library = context->GetDriverLibrary(); library) {
-        return library;
+    if (context) {
+        if (auto library = context->GetDriverLibrary()) {
+            return library;
+        }
     }
 #endif
     auto library = std::make_shared<Common::DynamicLibrary>();
@@ -190,16 +193,13 @@ vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::EmuWindow& e
 
         if ((res = instance.createAndroidSurfaceKHR(&android_ci, nullptr, &surface)) !=
             vk::Result::eSuccess) {
-            LOG_CRITICAL(Render_Vulkan, "Failed to initialize Android surface: {}",
-                         vk::to_string(res));
-            UNREACHABLE();
+            throw vk::SystemError(vk::make_error_code(res), "Failed to initialize Android surface");
         }
     }
 #endif
 
     if (!surface) {
-        LOG_CRITICAL(Render_Vulkan, "Presentation not supported on this platform");
-        UNREACHABLE();
+        throw GpuFault::InitializationError("Presentation not supported on this platform");
     }
 
     return surface;
@@ -289,13 +289,13 @@ vk::UniqueInstance CreateInstance(const Common::DynamicLibrary& library,
                                   Frontend::WindowSystemType window_type, bool enable_validation,
                                   bool dump_command_buffers) {
     if (!library.IsLoaded()) {
-        throw std::runtime_error("Failed to load Vulkan driver library");
+        throw GpuFault::InitializationError("Failed to load Vulkan driver library");
     }
 
     const auto vkGetInstanceProcAddr =
         library.GetSymbol<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
     if (!vkGetInstanceProcAddr) {
-        throw std::runtime_error("Failed GetSymbol vkGetInstanceProcAddr");
+        throw GpuFault::InitializationError("Failed GetSymbol vkGetInstanceProcAddr");
     }
     VULKAN_HPP_DEFAULT_DISPATCHER.init(vkGetInstanceProcAddr);
 
@@ -303,7 +303,7 @@ vk::UniqueInstance CreateInstance(const Common::DynamicLibrary& library,
                                       ? vk::enumerateInstanceVersion()
                                       : VK_API_VERSION_1_0;
     if (available_version < TargetVulkanApiVersion) {
-        throw std::runtime_error(fmt::format(
+        throw GpuFault::InitializationError(fmt::format(
             "Vulkan {}.{} is required, but only {}.{} is supported by instance!",
             VK_VERSION_MAJOR(TargetVulkanApiVersion), VK_VERSION_MINOR(TargetVulkanApiVersion),
             VK_VERSION_MAJOR(available_version), VK_VERSION_MINOR(available_version)));

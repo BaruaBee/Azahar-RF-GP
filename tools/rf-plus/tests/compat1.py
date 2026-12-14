@@ -142,7 +142,56 @@ void acquire_test(){
     GpuFault::reason=GpuFault::Reason::None;
     std::cout<<"Acquire success, suboptimal image, outdated, surface loss, device loss and closing OK\n";
 }
+namespace fmt {
+template<class... T> std::string format(const char* message, T...) { return message; }
+}
+void pick_device(unsigned physical_device_index, const std::vector<int>& physical_devices) {
+"""
+code += part("vk_instance.cpp", "    if (physical_device_index >=", "    physical_device = physical_devices")
+code += r"""
+}
+struct InitProbe {
+    bool device_ok = true;
+    int releases = 0;
+    int* image_memory = nullptr;
+    int allocator = 0;
+    bool CreateDevice() {
+        if (!device_ok) return false;
+        allocator = 1;
+        image_memory = new int{};
+        return true;
+    }
+    void CreateFormatTable() {}
+    void CollectToolingInfo() {}
+    void CreateCustomFormatTable() {}
+    void CreateAttribTable() { throw GpuFault::InitializationError("unsupported"); }
+    void vmaDestroyAllocator(int id) { assert(id == 1); ++releases; }
+    void init() {
+"""
+code += part("vk_instance.cpp", "    try {\n        if (!CreateDevice())", "\n}\n\nInstance::~Instance()")
+code += r"""
+    }
+};
 int main(){
+    using GpuFault::Guard, GpuFault::Reason, GpuFault::reason;
+    Guard("no device",[]{pick_device(0,{});});
+    assert(reason == Reason::Initialization);
+    reason = Reason::None;
+    Guard("stale index",[]{pick_device(1,{0});});
+    assert(reason == Reason::Initialization);
+    reason = Reason::None;
+    Guard("valid device",[]{pick_device(0,{0});});
+    assert(reason == Reason::None);
+    InitProbe probe;
+    probe.device_ok = false;
+    Guard("create device",[&]{probe.init();});
+    assert(reason == Reason::Initialization && !probe.releases);
+    reason = Reason::None;
+    probe.device_ok = true;
+    Guard("cleanup",[&]{probe.init();});
+    assert(reason == Reason::Initialization && probe.releases == 1);
+    reason = Reason::None;
+    std::cout<<"Empty devices, stale index, valid device, failed creation and late cleanup OK\n";
     acquire_test();
     using namespace GpuFault;
     std::condition_variable cv;
@@ -167,9 +216,26 @@ int main(){
     assert(!tick && reason==Reason::Device && std::chrono::steady_clock::now()-start<2s);
     Guard("cancel",[]{Check();assert(false);});
     reason=Reason::None;
-    Guard("driver",[]{throw std::system_error(-2,std::generic_category());});
+    struct VkCategory final : std::error_category {
+        const char* name() const noexcept override { return "vk::Result"; }
+        std::string message(int) const override { return "test Vulkan"; }
+    } vk_category;
+    Guard("driver",[&]{throw std::system_error(-2,vk_category);});
     assert(reason==Reason::Capacity);
     reason=Reason::None;
+    Guard("file",[]{throw std::system_error(-2,std::generic_category());});
+    assert(reason==Reason::HostSystem);
+    reason=Reason::None;
+    Guard("allocation",[]{throw std::bad_alloc{};});
+    assert(reason==Reason::HostMemory);
+    reason=Reason::None;
+    Guard("driver init",[]{throw InitializationError("unsupported");});
+    assert(reason==Reason::Initialization);
+    reason=Reason::None;
+    Guard("host",[]{throw std::runtime_error("other");});
+    assert(reason==Reason::Runtime);
+    reason=Reason::None;
+    std::cout<<"Stability2 host, Vulkan, allocation and runtime errors classified OK\n";
     Driver("other",-42); assert(reason==Reason::Driver);
     reason=Reason::None;
     std::cout<<"Wait timeout, unnotified device loss, first error and cancellation OK\n";

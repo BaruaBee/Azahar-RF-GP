@@ -845,9 +845,9 @@ bool PresentWindow::RemakeImages(bool new_surface, std::stop_token token) {
             std::unique_lock lock{recreate_surface_mutex};
             if (!swapchain.CanReuseSurface()) {
                 Common::CondvarWait(recreate_surface_cv, lock, token,
-                                    [this] { return surface != next_surface; });
+                                    [this] { return surface != next_surface || GpuFault::Failed(); });
             }
-            if (token.stop_requested()) {
+            if (token.stop_requested() || GpuFault::Failed()) {
                 return false;
             }
             surface = next_surface;
@@ -939,8 +939,13 @@ void PresentWindow::NotifySurfaceChanged() {
         next_surface = vk::SurfaceKHR{};
     }
 
-    next_surface = CreateSurface(instance.GetInstance(), emu_window);
-    recreate_surface_cv.notify_one();
+    // This callback runs on the Android UI thread, outside the emulation guard.
+    // Never publish a null replacement to either presentation path on failure.
+    next_surface = surface;
+    GpuFault::Guard("Android surface recreation", [&] {
+        next_surface = CreateSurface(instance.GetInstance(), emu_window);
+    });
+    recreate_surface_cv.notify_all();
 #endif
 }
 

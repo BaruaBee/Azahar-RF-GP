@@ -61,6 +61,7 @@ import org.citra.citra_emu.utils.NetPlayManager
 import org.citra.citra_emu.utils.PermissionsHandler
 import org.citra.citra_emu.utils.RefreshRateUtil
 import org.citra.citra_emu.utils.ThemeUtil
+import org.citra.citra_emu.utils.EmulationSession
 import org.citra.citra_emu.viewmodel.EmulationViewModel
 
 class EmulationActivity : AppCompatActivity() {
@@ -85,6 +86,22 @@ class EmulationActivity : AppCompatActivity() {
                 supportFragmentManager.findFragmentById(R.id.fragment_container) as NavHostFragment
             return navHostFragment.getChildFragmentManager().fragments.last() as EmulationFragment
         }
+
+    // A restored Fragment can request its owner inside super.onCreate().
+    internal fun sessionForGame(): EmulationSession =
+        emulationViewModel.session ?: replaceGameSession()
+
+    private fun replaceGameSession(): EmulationSession {
+        val session = NativeLibrary.beginSession(this)
+        emulationViewModel.session = session
+        emulationViewModel.updateProgress("", 0, 0)
+        return session
+    }
+
+    override fun onResumeFragments() {
+        super.onResumeFragments()
+        emulationViewModel.session?.let { NativeLibrary.deliverSessionEvents(it) }
+    }
 
     private var isRotationBlocked: Boolean = true
     private var isEmulationRunning: Boolean = false
@@ -127,6 +144,7 @@ class EmulationActivity : AppCompatActivity() {
 
         super.onCreate(savedInstanceState)
 
+        if (sessionForGame().active) NativeLibrary.setEmulationActivity(this)
         isActivityRecreated = savedInstanceState != null
         if (!isActivityRecreated) processGame = null
 
@@ -178,7 +196,8 @@ class EmulationActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         val launchUri = GameHelper.getLaunchUri(intent)
-        if (launchUri != null && launchUri != Uri.EMPTY &&
+        if (emulationViewModel.session?.ended == false &&
+            launchUri != null && launchUri != Uri.EMPTY &&
             launchUri == GameHelper.getLaunchUri(this.intent)
         ) {
             val requestedSlot = intent.getIntExtra("loadStateSlot", -1)
@@ -192,9 +211,9 @@ class EmulationActivity : AppCompatActivity() {
             Log.info("[EmulationActivity] Ignoring relaunch of the running game")
             return
         }
+        // Invalidate the old game before changing the intent, not at surface creation.
+        replaceGameSession()
         setIntent(intent)
-
-        NativeLibrary.stopEmulation()
         NativeLibrary.playTimeManagerStop()
 
         isEmulationReady = false
@@ -337,18 +356,19 @@ class EmulationActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         EmulationLifecycleUtil.removeHook(onShutdown)
-        NativeLibrary.playTimeManagerStop()
+        val owner = NativeLibrary.sEmulationActivity.get() === this
+        if (owner) NativeLibrary.playTimeManagerStop()
         isEmulationRunning = false
-        instance = null
+        if (instance === this) instance = null
         secondaryDisplayManager.releasePresentation()
         secondaryDisplayManager.releaseVD()
 
-        if (isFinishing) {
+        if (owner && isFinishing) {
             CitraSettings.activeSettings.changeToGlobalContext()
             processGame = null
-            NativeLibrary.stopEmulation()
+            emulationViewModel.session?.let { NativeLibrary.endSession(it) }
         }
-
+        if (owner) NativeLibrary.clearEmulationActivity()
         super.onDestroy()
     }
 

@@ -1,5 +1,21 @@
 # RF Plus 桌面回归测试
 
+## GP 1.0.2a · Android ARM64
+
+在下方 Stability2 测试基础上增加会话切换和故障留档回归。启动编号在切换游戏时分配，迟到的停止请求必须与当前编号匹配。显示表面就绪、着色器进度、错误弹窗和退出回调均按会话判断。读档进入恢复阶段后若有致命错误，即使同时退出也要保留记录。
+
+- 在仓库根目录运行 `python tools/rf-plus/tests/session_routing.py session_routing.cpp`，用 C++20 编译运行生成文件。该脚本提取当前 JNI 停止入口和核心循环判断，模拟旧页面迟到退出、正常取消及两种致命错误与停止重叠。
+- 用 C++20 运行 `LaunchControlTest.cpp`，覆盖 200 轮启动与取消竞争、200 轮迟到取消与替换启动竞争。
+- 用 Kotlin/JVM 编译 Android 工程的 `utils/EmulationSession.kt`、`utils/SessionExit.kt` 和本目录的 `EmulationSessionTest.kt`。检查新页面创建显示表面前后、屏幕旋转期间、退出结果投递后的回调归属。
+- 安卓真机仍需验证多次切换游戏、息屏恢复、错误弹窗期间切换、读档中退出及普通版和独立版各自的覆盖更新。
+
+## Stability2 · GP 1.0.2 Android ARM64 测试包
+
+- 先运行下文 Compat1 和 SaveFix1.2 的主机测试。Compat1 现在还会提取 Vulkan 设备索引验证及构造失败清理路径，检查设备列表为空、索引失效、设备创建失败、分配器回收和系统错误分类。
+- 用 C++20 编译运行同目录的 `LaunchControlTest.cpp`，使用线程库。测试覆盖启动前取消、等待时取消、通知丢失、替换启动、200 次停止与启动并发及表面恢复。
+- 用 Kotlin/JVM 将 Android 工程的 `utils/CrashArchive.kt`、`utils/SessionExit.kt` 和本目录的 `SessionExitTest.kt` 一起编译运行。另运行原有 CrashArchiveTest。正常退出和常规加载错误不生成中断记录，致命读档失败归档后只关闭界面，避免重复弹窗。
+- 真机重点检查启动时立即退出、锁屏后恢复、横竖屏切换、切换游戏后打开菜单、即时读档和再次启动。只用备份副本测试旧档。出现问题时从「主页 → 选项 → 分享日志文件」导出本次记录，分享前先检查隐私信息。主机测试无法替代真实驱动和系统内存压力测试。
+
 ## Installer 2.3 · GP 1.0.2 Android ARM64
 
 - 主要面向 CIA 和用户目录位于同一张 TF 卡的场景。为避免依赖 Android 文档路径判断存储卷，所有经 Android 安装队列导入的本地普通游戏、更新和 DLC 在输入达到 2 MiB 时均启用分组。压缩容器、小文件和其他导入沿用单块传输。

@@ -303,18 +303,20 @@ class SettingsFragmentPresenter(
                     IntSetting.TURBO_LIMIT.defaultValue.toFloat()
                 )
             )
-            add(
-                SwitchSetting(
-                    editingSettings,
-                    BooleanSetting.CHECK_FOR_UPDATES,
-                    R.string.check_for_updates,
-                    R.string.check_for_updates_description,
-                    BooleanSetting.CHECK_FOR_UPDATES.key,
-                    BooleanSetting.CHECK_FOR_UPDATES.defaultValue,
-                    isEnabled = !BuildConfig.DEBUG
+            if (!BuildUtil.isGpStandalone) {
+                add(
+                    SwitchSetting(
+                        editingSettings,
+                        BooleanSetting.CHECK_FOR_UPDATES,
+                        R.string.check_for_updates,
+                        R.string.check_for_updates_description,
+                        BooleanSetting.CHECK_FOR_UPDATES.key,
+                        BooleanSetting.CHECK_FOR_UPDATES.defaultValue,
+                        isEnabled = !BuildConfig.DEBUG
+                    )
                 )
-            )
-            if (!BuildUtil.isGooglePlayBuild) {
+            }
+            if (BuildUtil.supportsRfUpdates) {
                 add(
                     SingleChoiceSetting(
                         editingSettings,
@@ -331,6 +333,8 @@ class SettingsFragmentPresenter(
                             )
                     )
                 )
+            }
+            if (!BuildUtil.isGooglePlayBuild) {
                 add(
                     SwitchSetting(
                         editingSettings,

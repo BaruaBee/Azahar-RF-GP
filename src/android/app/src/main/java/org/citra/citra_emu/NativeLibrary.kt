@@ -33,6 +33,7 @@ import java.util.Date
 import org.citra.citra_emu.activities.EmulationActivity
 import org.citra.citra_emu.model.Game
 import org.citra.citra_emu.utils.BuildUtil
+import org.citra.citra_emu.utils.EmulationSession
 import org.citra.citra_emu.utils.FileUtil
 import org.citra.citra_emu.utils.GraphicsUtil
 import org.citra.citra_emu.utils.Log
@@ -60,6 +61,7 @@ object NativeLibrary {
      */
     const val TOUCHSCREEN_DEVICE = "Touchscreen"
 
+    @Volatile
     @JvmField
     var sEmulationActivity = WeakReference<EmulationActivity?>(null)
     private var alertResult = false
@@ -181,10 +183,40 @@ object NativeLibrary {
      */
     external fun setInsertedCartridge(path: String)
 
-    /**
-     * Begins emulation.
-     */
-    external fun run(path: String): Int
+    // Reserve on the UI thread so Stop also cancels a launch queued behind directory I/O.
+    private external fun prepareLaunch(): Long
+
+    internal fun beginSession(activity: EmulationActivity): EmulationSession {
+        val owner = EmulationSession.begin(prepareLaunch())
+        cancelOldDialogs()
+        setEmulationActivity(activity)
+        return owner
+    }
+
+    internal fun endSession(owner: EmulationSession) {
+        if (owner.stop()) {
+            stopEmulation(owner.id)
+            cancelOldDialogs()
+        }
+    }
+
+    // Called on the main thread. Keep the result for a recreated Activity when detached.
+    internal fun deliverSessionEvents(owner: EmulationSession) {
+        if (!owner.active) return
+        val activity = sEmulationActivity.get() ?: return
+        if (activity.isFinishing || activity.isDestroyed ||
+            activity.emulationViewModel.session !== owner ||
+            activity.supportFragmentManager.isStateSaved
+        ) return
+        val result = owner.takeExit()
+        if (result != 0) {
+            exitEmulationActivity(result)
+        } else if (owner.takeReady()) {
+            activity.onEmulationStarted()
+        }
+    }
+
+    external fun run(path: String, launch: Long, startupSlot: Int): Int
 
     // Surface Handling
     external fun surfaceChanged(surf: Surface)
@@ -214,7 +246,7 @@ object NativeLibrary {
     /**
      * Stops emulation.
      */
-    external fun stopEmulation()
+    private external fun stopEmulation(launch: Long)
 
     /**
      * Returns true if emulation is running (or is paused).
@@ -339,25 +371,44 @@ object NativeLibrary {
     external fun downloadTitleFromNus(title: Long): InstallStatus
 
     private var coreErrorAlertResult = false
-    private var coreErrorAlertPending = false
+    private var pendingAlertLaunch = 0L
     private val coreErrorAlertLock = Object()
 
-    private fun onCoreErrorImpl(title: String, message: String, canContinue: Boolean) {
-        val emulationActivity = sEmulationActivity.get()
-        if (emulationActivity == null || emulationActivity.isFinishing ||
-            emulationActivity.isDestroyed || emulationActivity.supportFragmentManager.isStateSaved
-        ) {
-            Log.error("[NativeLibrary] Cannot show core error after activity state was saved")
-            synchronized(coreErrorAlertLock) {
-                coreErrorAlertResult = canContinue && emulationActivity != null &&
-                    !emulationActivity.isFinishing && !emulationActivity.isDestroyed
-                coreErrorAlertPending = false
-                coreErrorAlertLock.notifyAll()
+    private fun finishCoreAlert(launch: Long, result: Boolean) {
+        synchronized(coreErrorAlertLock) {
+            if (launch == 0L || pendingAlertLaunch != launch) return
+            coreErrorAlertResult = result
+            pendingAlertLaunch = 0L
+            coreErrorAlertLock.notifyAll()
+        }
+    }
+
+    private fun cancelOldDialogs() {
+        synchronized(coreErrorAlertLock) {
+            if (pendingAlertLaunch != 0L && !EmulationSession.accepts(pendingAlertLaunch)) {
+                finishCoreAlert(pendingAlertLaunch, false)
             }
+        }
+        val activity = sEmulationActivity.get() ?: return
+        if (activity.isDestroyed) return
+        val manager = activity.supportFragmentManager
+        for (tag in listOf(CoreErrorDialogFragment.TAG, EmulationErrorDialogFragment.TAG)) {
+            (manager.findFragmentByTag(tag) as? DialogFragment)?.dismissAllowingStateLoss()
+        }
+    }
+
+    private fun onCoreErrorImpl(launch: Long, title: String, message: String, canContinue: Boolean) {
+        val activity = sEmulationActivity.get()
+        if (!EmulationSession.accepts(launch) || activity == null || activity.isFinishing ||
+            activity.isDestroyed || activity.emulationViewModel.session?.id != launch ||
+            activity.supportFragmentManager.isStateSaved
+        ) {
+            finishCoreAlert(launch, canContinue && EmulationSession.accepts(launch) &&
+                activity != null && !activity.isFinishing && !activity.isDestroyed)
             return
         }
-        val fragment = CoreErrorDialogFragment.newInstance(title, message, canContinue)
-        fragment.show(emulationActivity.supportFragmentManager, CoreErrorDialogFragment.TAG)
+        val fragment = CoreErrorDialogFragment.newInstance(launch, title, message, canContinue)
+        fragment.showNow(activity.supportFragmentManager, CoreErrorDialogFragment.TAG)
     }
 
     /**
@@ -366,7 +417,8 @@ object NativeLibrary {
      */
     @Keep
     @JvmStatic
-    fun onCoreError(error: CoreError?, details: String): Boolean {
+    fun onCoreError(launch: Long, error: CoreError?, details: String): Boolean {
+        if (!EmulationSession.accepts(launch)) return false
         val emulationActivity = sEmulationActivity.get()
         if (emulationActivity == null) {
             Log.error("[NativeLibrary] EmulationActivity not present")
@@ -447,17 +499,18 @@ object NativeLibrary {
 
         // A fast dismissal (or a backgrounded activity) may complete before wait().
         synchronized(coreErrorAlertLock) {
-            coreErrorAlertPending = true
+            if (!EmulationSession.accepts(launch)) return false
+            pendingAlertLaunch = launch
             coreErrorAlertResult = false
-            emulationActivity.runOnUiThread { onCoreErrorImpl(title, message, canContinue) }
+            emulationActivity.runOnUiThread { onCoreErrorImpl(launch, title, message, canContinue) }
             try {
-                while (coreErrorAlertPending) coreErrorAlertLock.wait()
+                while (pendingAlertLaunch == launch) coreErrorAlertLock.wait()
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
-                coreErrorAlertPending = false
+                finishCoreAlert(launch, false)
                 return false
             }
-            return canContinue && coreErrorAlertResult
+            return canContinue && coreErrorAlertResult && EmulationSession.accepts(launch)
         }
     }
 
@@ -572,7 +625,8 @@ object NativeLibrary {
                 emulationActivity.finish()
                 return@runOnUiThread
             }
-            EmulationErrorDialogFragment.newInstance(resultCode).showNow(
+            val session = emulationActivity.emulationViewModel.session ?: return@runOnUiThread
+            EmulationErrorDialogFragment.newInstance(resultCode, session.id).showNow(
                 emulationActivity.supportFragmentManager,
                 EmulationErrorDialogFragment.TAG
             )
@@ -589,7 +643,9 @@ object NativeLibrary {
             val title: String
             val message: String
             when (coreError) {
-                CoreError.DeviceLost, CoreError.BufferLimit, CoreError.DriverError -> {
+                CoreError.DeviceLost, CoreError.BufferLimit, CoreError.DriverError,
+                CoreError.GraphicsInit, CoreError.HostMemory, CoreError.HostSystem,
+                CoreError.RuntimeFailure -> {
                     title = getString(R.string.compat_title)
                     message = getString(coreError.stringRes)
                 }
@@ -644,7 +700,9 @@ object NativeLibrary {
                     )
                 )
                 .setPositiveButton(android.R.string.ok) { _: DialogInterface?, _: Int ->
-                    emulationActivity.finish()
+                    if (EmulationSession.accepts(requireArguments().getLong(LAUNCH))) {
+                        emulationActivity.finish()
+                    }
                 }
                 .create()
             alert.show()
@@ -661,8 +719,11 @@ object NativeLibrary {
 
             const val RESULT_CODE = "resultcode"
 
-            fun newInstance(resultCode: Int): EmulationErrorDialogFragment {
+            const val LAUNCH = "launch"
+
+            fun newInstance(resultCode: Int, launch: Long): EmulationErrorDialogFragment {
                 val args = Bundle()
+                args.putLong(LAUNCH, launch)
                 args.putInt(RESULT_CODE, resultCode)
                 val fragment = EmulationErrorDialogFragment()
                 fragment.arguments = args
@@ -767,8 +828,6 @@ object NativeLibrary {
     external fun getSavestateInfo(): Array<SaveStateInfo>?
 
     external fun getSavestateInfoForTitle(titleId: Long): Array<SaveStateInfo>?
-
-    external fun setStartupLoadStateSlot(slot: Int)
 
     // True means the core accepted this request. Actual I/O runs on its emulation thread.
     external fun saveState(slot: Int, expected: Long): Boolean
@@ -1087,7 +1146,11 @@ object NativeLibrary {
         ErrorShaderCacheCrash(18, R.string.core_error_shader_cache_crash),
         DeviceLost(1001, R.string.compat_device_lost),
         BufferLimit(1002, R.string.compat_buffer_limit),
-        DriverError(1003, R.string.compat_driver_error);
+        DriverError(1003, R.string.compat_driver_error),
+        GraphicsInit(1004, R.string.stability_graphics_init),
+        HostMemory(1005, R.string.stability_host_memory),
+        HostSystem(1006, R.string.stability_host_system),
+        RuntimeFailure(1007, R.string.stability_runtime);
 
         companion object {
             fun fromInt(value: Int): CoreError = entries.find { it.value == value } ?: ErrorUnknown
@@ -1105,7 +1168,7 @@ object NativeLibrary {
     }
 
     class CoreErrorDialogFragment : DialogFragment() {
-        private var userChosen = false
+        private var choice: Boolean? = null
         override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
             val title = requireArguments().getString(TITLE)
             val message = requireArguments().getString(MESSAGE)
@@ -1120,13 +1183,11 @@ object NativeLibrary {
                 )
             if (canContinue) {
                 dialog.setPositiveButton(R.string.continue_button) { _: DialogInterface?, _: Int ->
-                    coreErrorAlertResult = true
-                    userChosen = true
+                    choice = true
                 }
             }
             dialog.setNegativeButton(R.string.abort_button) { _: DialogInterface?, _: Int ->
-                coreErrorAlertResult = false
-                userChosen = true
+                choice = false
             }
             val alert = dialog.create()
             alert.show()
@@ -1138,29 +1199,25 @@ object NativeLibrary {
         override fun onDismiss(dialog: DialogInterface) {
             super.onDismiss(dialog)
             val canContinue = requireArguments().getBoolean(CAN_CONTINUE)
-            if (!userChosen) {
-                coreErrorAlertResult = canContinue
-            }
-            synchronized(coreErrorAlertLock) {
-                coreErrorAlertPending = false
-                coreErrorAlertLock.notifyAll()
-            }
+            finishCoreAlert(requireArguments().getLong(LAUNCH), choice ?: canContinue)
         }
 
         companion object {
             const val TAG = "CoreErrorDialogFragment"
-
+            const val LAUNCH = "launch"
             const val TITLE = "title"
             const val MESSAGE = "message"
             const val CAN_CONTINUE = "canContinue"
 
             fun newInstance(
+                launch: Long,
                 title: String,
                 message: String,
                 canContinue: Boolean
             ): CoreErrorDialogFragment {
                 val frag = CoreErrorDialogFragment()
                 val args = Bundle()
+                args.putLong(LAUNCH, launch)
                 args.putString(TITLE, title)
                 args.putString(MESSAGE, message)
                 args.putBoolean(CAN_CONTINUE, canContinue)

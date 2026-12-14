@@ -26,6 +26,7 @@
 #endif
 #include "common/hitch_tracker.h"
 #include "core/core.h"
+#include "core/running_title.h"
 #include "core/core_timing.h"
 #include "core/file_sys/delay_generator.h"
 #include "core/frontend/camera/factory.h"
@@ -185,9 +186,8 @@ void PollLoadStateRequest() {
     if (slot > 0) {
         // (A slot with nothing in it is not asked for: the load fails and the game stands still)
         Core::System& system = Core::System::GetInstance();
-        u64 title_id{};
-        if (system.IsPoweredOn() &&
-            system.GetAppLoader().ReadProgramId(title_id) == Loader::ResultStatus::Success) {
+        const u64 title_id = Core::running_title_id.load();
+        if (title_id && system.IsPoweredOn()) {
             const auto states = Core::ListSaveStates(title_id, system.Movie().GetCurrentMovieID());
             const bool there = std::ranges::any_of(
                 states, [slot](const auto& state) { return static_cast<int>(state.slot) == slot; });
@@ -590,11 +590,7 @@ void PollReloadSettingsRequest() {
         LOG_INFO(Frontend, "Reading the settings files and applying them on request");
         std::thread([] {
             auto& system = Core::System::GetInstance();
-            u64 program_id{};
-            if (system.IsPoweredOn()) {
-                system.GetAppLoader().ReadProgramId(program_id);
-            }
-            Config config(program_id);
+            Config config(Core::running_title_id.load());
             system.ApplySettings();
             LOG_INFO(Frontend, "Settings files read and applied");
         }).detach();

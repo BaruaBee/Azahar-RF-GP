@@ -4,35 +4,32 @@
 
 package org.citra.citra_emu.utils
 
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.Keep
-import androidx.lifecycle.ViewModelProvider
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.R
-import org.citra.citra_emu.activities.EmulationActivity
-import org.citra.citra_emu.viewmodel.EmulationViewModel
 
 @Keep
 object DiskShaderCacheProgress {
-    private lateinit var emulationViewModel: EmulationViewModel
-
-    private fun prepareViewModel() {
-        emulationViewModel =
-            ViewModelProvider(
-                NativeLibrary.sEmulationActivity.get() as EmulationActivity
-            )[EmulationViewModel::class.java]
-    }
+    private val main = Handler(Looper.getMainLooper())
 
     @JvmStatic
-    fun loadProgress(stage: LoadCallbackStage, progress: Int, max: Int, obj: String) {
-        val emulationActivity = NativeLibrary.sEmulationActivity.get()
-        if (emulationActivity == null) {
-            Log.error("[DiskShaderCacheProgress] EmulationActivity not present")
-            return
-        }
-
-        emulationActivity.runOnUiThread {
+    fun loadProgress(launch: Long, stage: LoadCallbackStage, progress: Int, max: Int, obj: String) {
+        if (!EmulationSession.accepts(launch)) return
+        main.post {
+            if (!EmulationSession.accepts(launch)) return@post
+            if (stage == LoadCallbackStage.Complete) {
+                EmulationSession.markReady(launch)?.let { NativeLibrary.deliverSessionEvents(it) }
+                return@post
+            }
+            val emulationActivity = NativeLibrary.sEmulationActivity.get() ?: return@post
+            if (emulationActivity.isDestroyed || emulationActivity.isFinishing) return@post
+            val emulationViewModel = emulationActivity.emulationViewModel
+            val owner = emulationViewModel.session ?: return@post
+            if (owner.id != launch || owner.ended) return@post
             when (stage) {
-                LoadCallbackStage.Prepare -> prepareViewModel()
+                LoadCallbackStage.Prepare -> emulationViewModel.updateProgress("", 0, 0)
 
                 LoadCallbackStage.Decompile -> emulationViewModel.updateProgress(
                     emulationActivity.getString(R.string.preparing_shaders),
@@ -46,7 +43,7 @@ object DiskShaderCacheProgress {
                     max
                 )
 
-                LoadCallbackStage.Complete -> emulationActivity.onEmulationStarted()
+                LoadCallbackStage.Complete -> Unit
             }
         }
     }

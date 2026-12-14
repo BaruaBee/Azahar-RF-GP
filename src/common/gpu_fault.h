@@ -4,6 +4,9 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <new>
+#include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include "common/logging/log.h"
 
@@ -11,7 +14,20 @@
 // every owning thread has joined. Never advance a GPU tick to cancel a wait.
 namespace GpuFault {
 
-enum class Reason : int { None = 0, Device = 1001, Capacity = 1002, Driver = 1003 };
+enum class Reason : int {
+    None = 0,
+    Device = 1001,
+    Capacity = 1002,
+    Driver = 1003,
+    Initialization = 1004,
+    HostMemory = 1005,
+    HostSystem = 1006,
+    Runtime = 1007,
+};
+
+struct InitializationError final : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 inline std::atomic<Reason> reason{Reason::None};
 
 inline bool Failed() {
@@ -49,8 +65,21 @@ void Guard(const char* stage, F&& work) {
         work();
     } catch (const Cancelled&) {
         // A different thread has reported the first fault.
+    } catch (const std::bad_alloc&) {
+        Report(Reason::HostMemory, stage, "Host allocation failed");
+    } catch (const InitializationError& error) {
+        Report(Reason::Initialization, stage, error.what());
     } catch (const std::system_error& error) {
-        Driver(stage, error.code().value(), error.what());
+        const auto& code = error.code();
+        if (std::string_view{code.category().name()} == "vk::Result") {
+            Driver(stage, code.value(), error.what());
+        } else {
+            LOG_CRITICAL(Core, "[Stability2] stage={} category={} code={} {}", stage,
+                         code.category().name(), code.value(), error.what());
+            Report(Reason::HostSystem, stage, error.what(), code.value());
+        }
+    } catch (const std::runtime_error& error) {
+        Report(Reason::Runtime, stage, error.what());
     }
 }
 

@@ -6,4 +6,8 @@
     <string name="compat_driver_error">The graphics driver reported an error. Restart the game or try another Vulkan driver.</string>
     <string name="compat_normal_log">Standard emulator log</string>
     <string name="compat_saved_log">Interrupted session · %1$tF %1$tT</string>
+    <string name="stability_graphics_init">Vulkan could not start. Check the selected graphics device and driver.</string>
+    <string name="stability_host_memory">The emulator could not allocate memory. Close other apps or try reducing the resolution.</string>
+    <string name="stability_host_system">A system operation failed. Check the emulator log for details.</string>
+    <string name="stability_runtime">Emulation stopped unexpectedly. Share the latest interrupted session log to help diagnose it.</string>
 </resources>

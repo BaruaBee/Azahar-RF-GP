@@ -8,6 +8,7 @@
 #include <fmt/ranges.h>
 
 #include "common/assert.h"
+#include "common/gpu_fault.h"
 #include "common/diagnostics.h"
 #include "common/settings.h"
 #include "common/trace_markers.h"
@@ -153,26 +154,39 @@ Instance::Instance(Frontend::EmuWindow& window, u32 physical_device_index)
                               Settings::values.dump_command_buffers.GetValue())},
       debug_callback{CreateDebugCallback(*instance, debug_utils_supported)},
       physical_devices{instance->enumeratePhysicalDevices()} {
-    const std::size_t num_physical_devices = static_cast<u16>(physical_devices.size());
-    ASSERT_MSG(physical_device_index < num_physical_devices,
-               "Invalid physical device index {} provided when only {} devices exist",
-               physical_device_index, num_physical_devices);
+    if (physical_device_index >= physical_devices.size()) {
+        throw GpuFault::InitializationError(fmt::format(
+            "Invalid physical device index {} ({} available)", physical_device_index,
+            physical_devices.size()));
+    }
 
     physical_device = physical_devices[physical_device_index];
     available_extensions = GetSupportedExtensions(physical_device);
     properties = physical_device.getProperties();
     if (properties.apiVersion < TargetVulkanApiVersion) {
-        throw std::runtime_error(fmt::format(
+        throw GpuFault::InitializationError(fmt::format(
             "Vulkan {}.{} is required, but only {}.{} is supported by device!",
             VK_VERSION_MAJOR(TargetVulkanApiVersion), VK_VERSION_MINOR(TargetVulkanApiVersion),
             VK_VERSION_MAJOR(properties.apiVersion), VK_VERSION_MINOR(properties.apiVersion)));
     }
 
-    CreateDevice();
-    CreateFormatTable();
-    CollectToolingInfo();
-    CreateCustomFormatTable();
-    CreateAttribTable();
+    // The destructor is not called if construction fails. Release the raw VMA
+    // objects before unwinding the RAII-owned device and instance.
+    try {
+        if (!CreateDevice()) {
+            throw GpuFault::InitializationError("Vulkan device creation failed");
+        }
+        CreateFormatTable();
+        CollectToolingInfo();
+        CreateCustomFormatTable();
+        CreateAttribTable();
+    } catch (...) {
+        delete image_memory;
+        if (allocator) {
+            vmaDestroyAllocator(allocator);
+        }
+        throw;
+    }
 }
 
 Instance::~Instance() {
@@ -405,9 +419,9 @@ void Instance::CreateAttribTable() {
                 format_properties = physical_device.getFormatProperties(attrib_format);
                 if (!(format_properties.bufferFeatures &
                       vk::FormatFeatureFlagBits::eVertexBuffer)) {
-                    ASSERT_MSG(
-                        count == 3,
-                        "Vertex attribute emulation is only supported for 3 component formats");
+                    if (count != 3) {
+                        throw GpuFault::InitializationError("Unsupported vertex attribute format");
+                    }
                     DetermineEmulation(format, needs_cast);
                     needs_emulation = true;
                 }
@@ -595,7 +609,8 @@ bool Instance::CreateDevice() {
     bool graphics_queue_found = false;
     for (std::size_t i = 0; i < family_properties.size(); i++) {
         const u32 index = static_cast<u32>(i);
-        if (family_properties[i].queueFlags & vk::QueueFlagBits::eGraphics) {
+        if (family_properties[i].queueCount &&
+            (family_properties[i].queueFlags & vk::QueueFlagBits::eGraphics)) {
             queue_family_index = index;
             graphics_queue_found = true;
         }
@@ -842,11 +857,13 @@ void Instance::CreateAllocator() {
         .vulkanApiVersion = TargetVulkanApiVersion,
     };
 
-    const VkResult result = vmaCreateAllocator(&allocator_info, &allocator);
+    VmaAllocator created{};
+    const VkResult result = vmaCreateAllocator(&allocator_info, &created);
     if (result != VK_SUCCESS) {
-        UNREACHABLE_MSG("Failed to initialize VMA with error {}", result);
+        throw vk::SystemError(vk::make_error_code(static_cast<vk::Result>(result)),
+                              "Failed to initialize VMA");
     }
-
+    allocator = created;
     image_memory = new ImageMemory(*this);
 }
 

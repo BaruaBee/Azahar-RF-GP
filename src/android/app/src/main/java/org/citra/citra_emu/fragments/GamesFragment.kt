@@ -243,7 +243,7 @@ class GamesFragment : Fragment() {
         // the home list's Check For Updates shows it again
         @Suppress("SimplifyBooleanWithConstants", "RedundantSuppression")
         if (!BuildConfig.DEBUG &&
-            !BuildUtil.isGooglePlayBuild &&
+            BuildUtil.supportsRfUpdates &&
             CitraSettings.activeSettings.get(BooleanSetting.CHECK_FOR_UPDATES) &&
             !homeViewModel.updatePromptShown
         ) {

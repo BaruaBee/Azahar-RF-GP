@@ -13,6 +13,9 @@ object BuildUtil {
         const val VANILLA = "vanilla"
     }
 
+    val isGpStandalone = BuildConfig.APPLICATION_ID.startsWith("io.github.baruabee.azahar.gp")
+    val supportsRfUpdates get() = !isGooglePlayBuild && !isGpStandalone
+
     fun assertNotGooglePlay() {
         if (isGooglePlayBuild) {
             error("Non-GooglePlay code being called in GooglePlay build")

@@ -17,7 +17,9 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.citra.citra_emu.R
 import org.citra.citra_emu.databinding.DialogCitraDirectoryBinding
 import org.citra.citra_emu.ui.main.MainActivity
+import org.citra.citra_emu.utils.BuildUtil
 import org.citra.citra_emu.utils.PermissionsHandler
+import org.citra.citra_emu.utils.ciaText
 import org.citra.citra_emu.viewmodel.HomeViewModel
 
 class CitraDirectoryDialogFragment : DialogFragment() {
@@ -46,6 +48,14 @@ class CitraDirectoryDialogFragment : DialogFragment() {
 
         isCancelable = false
         return MaterialAlertDialogBuilder(requireContext())
+            .apply {
+                if (BuildUtil.isGpStandalone) {
+                    setMessage(requireContext().ciaText(
+                        "请为独立版选择单独的用户目录（例如 Azahar-GP-Solo）。与其他版本共用会同时修改存档和设置。",
+                        "Choose a separate user folder such as Azahar-GP-Solo. Sharing a folder also shares saves and settings."
+                    ))
+                }
+            }
             .setView(binding.root)
             .setTitle(R.string.select_citra_user_folder)
             .setPositiveButton(android.R.string.ok) { _: DialogInterface?, _: Int ->
