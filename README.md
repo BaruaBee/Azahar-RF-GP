@@ -1,14 +1,46 @@
 # Azahar-RF-GP
 
-**1.0.3 正式版 · Android 10+ · ARM64 · Vulkan**
+**1.1.0 正式版 · Android 10+ · ARM64 · Vulkan**
 
-[普通版 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.0.3/Azahar-RF-GP-1.0.3-arm64.apk) · [Solo 独立版 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.0.3/Azahar-RF-GP-1.0.3-Solo-arm64.apk) · [SHA-256](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.0.3/GP-1.0.3-SHA256SUMS.txt)
+[普通版 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.0/Azahar-RF-GP-1.1.0-arm64.apk) · [Solo 独立版 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.0/Azahar-RF-GP-1.1.0-Solo-arm64.apk) · [SHA-256](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.0/GP-1.1.0-SHA256SUMS.txt)
 
-[已发布版本和校验文件](https://github.com/BaruaBee/Azahar-RF-GP/releases) · [构建指南](tools/rf-plus/BUILD.md) · [回归测试](tools/rf-plus/tests)
+[已发布版本和校验文件](https://github.com/BaruaBee/Azahar-RF-GP/releases) · [构建指南](tools/rf-plus/BUILD.md) · [回归测试](tools/rf-plus/tests) · [崩溃反馈与隐私说明](PRIVACY.md)
 
-Azahar-RF-GP 是 [Azahar RF](https://github.com/rfandango/azahar-rf) 的非官方 Android fork。1.0.0 从 Stability1 整理而来，接替原来的 RF Plus 性能实验版。首版集中处理三个日常问题，分别是首次进入新场景时的着色器卡顿、双屏渲染的额外开销，以及覆盖安装中断后的数据恢复。
+Azahar-RF-GP 是基于 [Azahar RF](https://github.com/rfandango/azahar-rf) 的非官方 Android 分支，整合 [AzaharPlus](https://github.com/f4mrfaux/AzaharPlus) 的部分功能。1.1.0 延续 RF `32ffb2762` 基线，新增按游戏选择字库、HD 字体增强、游戏遮罩和手柄增强。
+
+**从 GP 1.0.3 升级**　可以在应用内检查更新，也可以从上方下载同一系列的 APK 覆盖安装。普通版和 Solo 的包名不同，能并存，建议分别选择用户目录。不要为了升级直接卸载。
 
 > **升级前请先在游戏内保存进度，并备份整个用户目录。** 普通版沿用 AOSP 公开测试签名，第三方也能签出同证书 APK。Solo 使用独立签名。请从本仓库 Releases 下载并核对 SHA-256。
+
+## 1.1.0 使用指南
+
+### 字体模糊和缺字分别怎么处理
+
+| 现象 | 建议操作 |
+| --- | --- |
+| 提高分辨率后人物更清楚，文字边缘仍然模糊 | 找到图形设置里的 **HD 字体增强**。仅限 Vulkan，默认关闭。1.5 倍起可选轻量或均衡，2 倍及以上可试高清档。关闭纹理滤镜，采样选游戏控制或线性，重启游戏后生效。高清档可能增加 GPU 负担，部分图标也会受到影响。 |
+| 有些汉字一直显示为问号或方框 | 长按游戏 → **专属字库**。可单独选 GP 内置中文、系统字库、导入的副本或数据目录中的字库包，重启游戏。使用游戏自带字库或特殊编码的文字可能仍会缺字。 |
+
+专属字库优先于原有游戏设置。选择“沿用原有游戏设置”可恢复原先的选择。目录字库可放在用户目录的 `字库名/sysdata/shared_font.bin` 或 `字库名/nand/` 中。标准包按主机地区自动选择，简中、繁中和韩文字库也可单独固定。切换数据目录后请重新确认字库。
+
+### 布局和按键
+
+- **游戏遮罩**　在游戏内菜单导入 PNG，可以设为当前布局默认图、单款游戏专用图，或给多款游戏共用一个分组。支持调整不透明度。需要按图片开孔定位双屏时，请切到自定义屏幕布局，再为当前图片导入配套 INI。临时布局可以关闭。
+- **手柄增强**　在“游戏手柄 → 手柄增强”中选择实体按键，可映射到一个或多个 3DS 按键。例如让 ZL 连发 A、让 ZR 锁定某个按键，再按一次解除。增强规则优先于原有绑定和快捷键。可按游戏设置或跟随全局。导入配置会替换目标范围内的按键、摇杆和快捷键等设置，请先导出备份。
+
+### 兼容性、内存和更新
+
+- 改进部分加密游戏与 CIA 的识别、分块读取和安装兼容性。仍需提供有权使用的内容和所需数据。安装时的取消和异常恢复保留原有保护。
+- 减少重复的 Vulkan 管线查找，检查驱动缓存长度和设备信息，遇到异常缓存时尝试重新创建。系统报告总内存不超过 4 GiB 时，满足空闲时间和剩余空间条件才会释放闲置的纹理内存块。实际回收量取决于场景。
+- GitHub API 限流或连接异常时尝试通过本仓库的发布页面检查更新。支持中断续传及重试，安装前校验文件、版本、包名和签名。两种版本分别获取自己的 APK。
+
+### 可选的崩溃反馈
+
+出现可识别的异常退出后，可以先预览摘要。**只有点击“发送一次”才会提交。** 可以取消或在“设置 → 崩溃反馈”管理提醒。摘要可能包含设备型号、游戏 Title ID、运行配置和错误位置，通过 Cloudflare 处理，保留约 30 天。原始日志、游戏和存档不会通过此功能发送。[查看全部字段、处理方式与删除申请渠道](PRIVACY.md)
+
+### 验证范围
+
+在约 4 GB 内存的 MuMu 测试实例上，以 Vulkan 5 倍分辨率进行了《大逆转裁判》《勇者斗恶龙怪兽篇》《异度神剑》《生化危机》的短时启动与退出测试。安装恢复覆盖 94 种模拟故障，手柄覆盖 33 个输入场景。桌面及模拟器测试不能保证所有安卓真机和长时间游玩均无异常。
 
 ## 1.0.3 更新内容
 
@@ -41,7 +73,7 @@ Azahar-RF-GP 是 [Azahar RF](https://github.com/rfandango/azahar-rf) 的非官�
 
 | 分支 | 内容 |
 | --- | --- |
-| [performance](https://github.com/BaruaBee/Azahar-RF-GP/tree/performance) | GP 的开发分支。1.0.3 的源码见 [gp-v1.0.3](https://github.com/BaruaBee/Azahar-RF-GP/tree/gp-v1.0.3)。 |
+| [performance](https://github.com/BaruaBee/Azahar-RF-GP/tree/performance) | GP 的开发分支。1.1.0 的源码见 [gp-v1.1.0](https://github.com/BaruaBee/Azahar-RF-GP/tree/gp-v1.1.0)。 |
 | [main](https://github.com/BaruaBee/Azahar-RF-GP/tree/main) | 保留 [Compat2](https://github.com/BaruaBee/Azahar-RF-Plus-Compat2/releases/tag/compat2-settings-b36570a5a) 的代码和 RF 性能策略，适合做兼容性对照。 |
 | [upstream-rf](https://github.com/BaruaBee/Azahar-RF-GP/tree/upstream-rf) | 早期性能对照使用的 RF 原始提交 `b36570a5a`。1.0.3 已同步 RF 正式版 `32ffb2762` 的增量。 |
 
@@ -84,7 +116,7 @@ RF 已有异步编译与磁盘缓存。GP 调整了任务顺序、等待方式�
 ### Plus 功能、共享字体与日志
 
 - 移植 [AzaharPlus 文件与系统组件支持](https://github.com/BaruaBee/Azahar-RF-GP/commit/340913ad0615b03edd42628f1d09e831358396d1)，补充 `.z3ds` 识别和内容加载逻辑。在系统文件页面可按地区选择最小系统、旧版或新版 3DS 组件。系统组件安装中断时已完成的组件会保留。请仅使用有权使用的内容。
-- 遇到部分汉字显示为问号，可以**长按该游戏 → 单独设置 → 系统 → 共享字体 → 内置中文**。重启后从游戏内存档读档。内置字库有 12,585 个字符，其中 11,450 个汉字，覆盖 GB 2312 的全部 6,763 个汉字。保留原有 7,479 个字符的排版前进宽度与行距，修正特殊符号边缘裁剪。自带字库或自定义编码的游戏仍可能缺字。
+- 遇到部分汉字显示为问号，可以**长按该游戏 → 专属字库 → GP 内置中文**。重启后从游戏内存档读档。内置字库有 12,585 个字符，其中 11,450 个汉字，覆盖 GB 2312 的全部 6,763 个汉字。保留原有 7,479 个字符的排版前进宽度与行距，修正特殊符号边缘裁剪。自带字库或自定义编码的游戏仍可能缺字。
 - 支持校验后导入共享字体，导入副本由各游戏共用，保留原机 NAND 文件。只想修复一款游戏时优先用单独设置。[字库来源、许可与回退顺序](https://github.com/BaruaBee/Azahar-RF-GP/blob/gp-v1.0.2/tools/font1/README.md)
 - 分享日志时生成可供接收应用读取的快照。排查字体问题可搜索 `[Font1]`，其中 `loaded=bundled-zh` 表示游戏已请求并收到内置字库。公开日志前请检查个人路径等信息。
 
@@ -132,7 +164,7 @@ RF 已有异步编译与磁盘缓存。GP 调整了任务顺序、等待方式�
 普通版包名为 `io.github.rfandango.azahar`，Solo 为 `io.github.baruabee.azahar.gp`。请下载与原安装版本对应的 APK。若同时使用两种版本，请给 Solo 分配单独的用户目录。系统通常拒绝降级，若提示签名冲突，请先核对来源并备份，避免直接卸载。
 
 ```powershell
-Get-FileHash .\Azahar-RF-GP-1.0.3*arm64.apk -Algorithm SHA256
+Get-FileHash .\Azahar-RF-GP-1.1.0*arm64.apk -Algorithm SHA256
 ```
 
 两个发行包的内部版本号、签名证书和文件摘要见[版本与依赖清单](tools/rf-plus/baseline.json)。为延续此前的即时存档兼容性，发行包沿用了 1.0.2a 的原生核心修订标识 `b36570a5a`。自行编译时版本号、核心修订标识与签名可能不同。
