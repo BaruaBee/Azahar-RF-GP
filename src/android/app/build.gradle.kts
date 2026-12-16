@@ -83,7 +83,7 @@ android {
         minSdk = 29
         targetSdk = 37
         versionCode = maxOf(34569418, autoVersion)
-        versionName = "1.1.0-gp-32ffb2762" + if (gpPerfLab) "-perflab2" else ""
+        versionName = "1.1.1-gp-333d9c782" + if (gpPerfLab) "-perflab2" else ""
 
         ndk {
             //noinspection ChromeOsAbiSupport

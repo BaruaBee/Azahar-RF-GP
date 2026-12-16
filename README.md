@@ -1,25 +1,27 @@
 # Azahar-RF-GP
 
-**1.1.0 正式版 · Android 10+ · ARM64 · Vulkan**
+**1.1.1 正式版 · Android 10+ · ARM64 · Vulkan**
 
-[普通版 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.0/Azahar-RF-GP-1.1.0-arm64.apk) · [Solo 独立版 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.0/Azahar-RF-GP-1.1.0-Solo-arm64.apk) · [SHA-256](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.0/GP-1.1.0-SHA256SUMS.txt)
+[普通版 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.1/Azahar-RF-GP-1.1.1-arm64.apk) · [Solo 独立版 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.1/Azahar-RF-GP-1.1.1-Solo-arm64.apk) · [SHA-256](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.1/GP-1.1.1-SHA256SUMS.txt)
 
 [已发布版本和校验文件](https://github.com/BaruaBee/Azahar-RF-GP/releases) · [构建指南](tools/rf-plus/BUILD.md) · [回归测试](tools/rf-plus/tests) · [崩溃反馈与隐私说明](PRIVACY.md)
 
-Azahar-RF-GP 是基于 [Azahar RF](https://github.com/rfandango/azahar-rf) 的非官方 Android 分支，整合 [AzaharPlus](https://github.com/f4mrfaux/AzaharPlus) 的部分功能。1.1.0 延续 RF `32ffb2762` 基线，新增按游戏选择字库、HD 字体增强、游戏遮罩和手柄增强。
+Azahar-RF-GP 是基于 [Azahar RF](https://github.com/rfandango/azahar-rf) 的非官方 Android 分支，整合 [AzaharPlus](https://github.com/f4mrfaux/AzaharPlus) 的部分功能。1.1.1 同步 [RF 333d9c782](https://github.com/rfandango/azahar-rf/releases/tag/333d9c782)，新增智慧重绘，改进即时存档、双屏显示和帧率控制。
 
-**从 GP 1.0.3 升级**　可以在应用内检查更新，也可以从上方下载同一系列的 APK 覆盖安装。普通版和 Solo 的包名不同，能并存，建议分别选择用户目录。不要为了升级直接卸载。
+**从 GP 1.1.0 或 1.0.3 升级**　可以在应用内检查更新，也可以从上方下载同一系列的 APK 覆盖安装。普通版和 Solo 的包名不同，能并存，建议分别选择用户目录。不要为了升级直接卸载。
 
 > **升级前请先在游戏内保存进度，并备份整个用户目录。** 普通版沿用 AOSP 公开测试签名，第三方也能签出同证书 APK。Solo 使用独立签名。请从本仓库 Releases 下载并核对 SHA-256。
 
-## 1.1.0 使用指南
+## 1.1.1 使用指南
 
 ### 字体模糊和缺字分别怎么处理
 
 | 现象 | 建议操作 |
 | --- | --- |
-| 提高分辨率后人物更清楚，文字边缘仍然模糊 | 找到图形设置里的 **HD 字体增强**。仅限 Vulkan，默认关闭。1.5 倍起可选轻量或均衡，2 倍及以上可试高清档。关闭纹理滤镜，采样选游戏控制或线性，重启游戏后生效。高清档可能增加 GPU 负担，部分图标也会受到影响。 |
+| 提高分辨率后人物更清楚，文字边缘仍然模糊 | 找到图形设置里的 **HD 字体增强**。仅限 Vulkan，默认关闭。1.5 倍起可试锐化增强或笔画重建，2 倍及以上可选智慧重绘。关闭纹理滤镜，采样选游戏控制或线性，重启游戏后生效。 |
 | 有些汉字一直显示为问号或方框 | 长按游戏 → **专属字库**。可单独选 GP 内置中文、系统字库、导入的副本或数据目录中的字库包，重启游戏。使用游戏自带字库或特殊编码的文字可能仍会缺字。 |
+
+**智慧重绘** 可用系统字体重绘已识别字库中的汉字和常用标点，无需另外安装纹理包。目前仅支持部分游戏，支持范围有待进一步完善。识别不到时保留原字形，符合条件时使用笔画增强。重绘可能增加内存和 GPU 占用。
 
 专属字库优先于原有游戏设置。选择“沿用原有游戏设置”可恢复原先的选择。目录字库可放在用户目录的 `字库名/sysdata/shared_font.bin` 或 `字库名/nand/` 中。标准包按主机地区自动选择，简中、繁中和韩文字库也可单独固定。切换数据目录后请重新确认字库。
 
@@ -40,7 +42,7 @@ Azahar-RF-GP 是基于 [Azahar RF](https://github.com/rfandango/azahar-rf) 的�
 
 ### 验证范围
 
-在约 4 GB 内存的 MuMu 测试实例上，以 Vulkan 5 倍分辨率进行了《大逆转裁判》《勇者斗恶龙怪兽篇》《异度神剑》《生化危机》的短时启动与退出测试。安装恢复覆盖 94 种模拟故障，手柄覆盖 33 个输入场景。桌面及模拟器测试不能保证所有安卓真机和长时间游玩均无异常。
+1.1.1 的桌面回归共 136 例，131 例通过、5 例因缺少 DSP 固件跳过。已检查存档损坏和回滚、字库识别和回退、帧率切换、启动与会话切换。正式包尚未完成实体掌机回归，实际效果因游戏、字体、设备和驱动而异。
 
 ## 1.0.3 更新内容
 
@@ -73,7 +75,7 @@ Azahar-RF-GP 是基于 [Azahar RF](https://github.com/rfandango/azahar-rf) 的�
 
 | 分支 | 内容 |
 | --- | --- |
-| [performance](https://github.com/BaruaBee/Azahar-RF-GP/tree/performance) | GP 的开发分支。1.1.0 的源码见 [gp-v1.1.0](https://github.com/BaruaBee/Azahar-RF-GP/tree/gp-v1.1.0)。 |
+| [performance](https://github.com/BaruaBee/Azahar-RF-GP/tree/performance) | GP 的开发分支。1.1.1 的源码见 [gp-v1.1.1](https://github.com/BaruaBee/Azahar-RF-GP/tree/gp-v1.1.1)。 |
 | [main](https://github.com/BaruaBee/Azahar-RF-GP/tree/main) | 保留 [Compat2](https://github.com/BaruaBee/Azahar-RF-Plus-Compat2/releases/tag/compat2-settings-b36570a5a) 的代码和 RF 性能策略，适合做兼容性对照。 |
 | [upstream-rf](https://github.com/BaruaBee/Azahar-RF-GP/tree/upstream-rf) | 早期性能对照使用的 RF 原始提交 `b36570a5a`。1.0.3 已同步 RF 正式版 `32ffb2762` 的增量。 |
 
@@ -164,7 +166,7 @@ RF 已有异步编译与磁盘缓存。GP 调整了任务顺序、等待方式�
 普通版包名为 `io.github.rfandango.azahar`，Solo 为 `io.github.baruabee.azahar.gp`。请下载与原安装版本对应的 APK。若同时使用两种版本，请给 Solo 分配单独的用户目录。系统通常拒绝降级，若提示签名冲突，请先核对来源并备份，避免直接卸载。
 
 ```powershell
-Get-FileHash .\Azahar-RF-GP-1.1.0*arm64.apk -Algorithm SHA256
+Get-FileHash .\Azahar-RF-GP-1.1.1*arm64.apk -Algorithm SHA256
 ```
 
 两个发行包的内部版本号、签名证书和文件摘要见[版本与依赖清单](tools/rf-plus/baseline.json)。为延续此前的即时存档兼容性，发行包沿用了 1.0.2a 的原生核心修订标识 `b36570a5a`。自行编译时版本号、核心修订标识与签名可能不同。
