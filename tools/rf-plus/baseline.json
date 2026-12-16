@@ -8,13 +8,13 @@
   "applicationId": "io.github.rfandango.azahar",
   "certificateSha256": "a40da80a59d170caa950cf15c18c454d47a39b26989d8b640ecd745ba71bf5dc",
   "releaseTag": "gp-v1.1.1",
-  "versionCode": null,
-  "releaseSha256": null,
+  "versionCode": 34581835,
+  "releaseSha256": "fc1158e201add4051ac19587e74d5f5515227b3bcc1068e21b4519c2e5c2305b",
   "solo": {
     "applicationId": "io.github.baruabee.azahar.gp",
     "versionName": "1.1.1-gp-333d9c782-solo",
-    "versionCode": null,
+    "versionCode": 34581843,
     "certificateSha256": "4256f3e3218b4facdabe87bebce03b0e54dad90414aeaf47f1fdd2950eba0235",
-    "releaseSha256": null
+    "releaseSha256": "66025b015f39ac354eb7c9c98e603ff7afdcb016a8acb5e400da0d0814bdd397"
   }
 }
