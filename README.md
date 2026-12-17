@@ -1,18 +1,24 @@
 # Azahar-RF-GP
 
-**1.1.1 正式版 · Android 10+ · ARM64 · Vulkan**
+**1.1.2 正式版 · Android 10+ · ARM64 · Vulkan**
 
-[普通版 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.1/Azahar-RF-GP-1.1.1-arm64.apk) · [Solo 独立版 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.1/Azahar-RF-GP-1.1.1-Solo-arm64.apk) · [SHA-256](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.1/GP-1.1.1-SHA256SUMS.txt)
+[普通版 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.2/Azahar-RF-GP-1.1.2-arm64.apk) · [Solo 独立版 APK](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.2/Azahar-RF-GP-1.1.2-Solo-arm64.apk) · [SHA-256](https://github.com/BaruaBee/Azahar-RF-GP/releases/download/gp-v1.1.2/GP-1.1.2-SHA256SUMS.txt)
 
 [已发布版本和校验文件](https://github.com/BaruaBee/Azahar-RF-GP/releases) · [构建指南](tools/rf-plus/BUILD.md) · [回归测试](tools/rf-plus/tests) · [崩溃反馈与隐私说明](PRIVACY.md)
 
-Azahar-RF-GP 是基于 [Azahar RF](https://github.com/rfandango/azahar-rf) 的非官方 Android 分支，整合 [AzaharPlus](https://github.com/f4mrfaux/AzaharPlus) 的部分功能。1.1.1 同步 [RF 333d9c782](https://github.com/rfandango/azahar-rf/releases/tag/333d9c782)，新增智慧重绘，改进即时存档、双屏显示和帧率控制。
+Azahar-RF-GP 是基于 [Azahar RF](https://github.com/rfandango/azahar-rf) 的非官方 Android 分支，整合 [AzaharPlus](https://github.com/f4mrfaux/AzaharPlus) 的部分功能。1.1.2 沿用 [RF 333d9c782](https://github.com/rfandango/azahar-rf/releases/tag/333d9c782)，修复部分游戏双屏不同倍率下的闪黑，新增智能采样、锐利线性和自定义快速存读档按键。
 
-**从 GP 1.1.0 或 1.0.3 升级**　可以在应用内检查更新，也可以从上方下载同一系列的 APK 覆盖安装。普通版和 Solo 的包名不同，能并存，建议分别选择用户目录。不要为了升级直接卸载。
+**从 GP 旧版升级**　可以在应用内检查更新，也可以从上方下载同一系列的 APK 覆盖安装。普通版和 Solo 的包名不同，能并存，建议分别选择用户目录。已安装 1.1.2 内部版时请手动下载同系列正式包覆盖。不要为了升级直接卸载。
 
 > **升级前请先在游戏内保存进度，并备份整个用户目录。** 普通版沿用 AOSP 公开测试签名，第三方也能签出同证书 APK。Solo 使用独立签名。请从本仓库 Releases 下载并核对 SHA-256。
 
-## 1.1.1 使用指南
+## 1.1.2 使用指南
+
+### 双屏与画质
+
+- 修复部分游戏上下屏倍率不同时的下屏闪黑与菜单背景短暂消失。《真女神转生 IV》可在上屏 5 倍、下屏 4 倍下重新体验战斗菜单。如仍遇到异常，可先让下屏跟随上屏。
+- Vulkan 开启硬件着色器后，二维图块间有接缝可试「智能采样」，想让边缘更清楚可试「锐利线性」。不确定时先用「由游戏控制」。
+- 游戏内的「快捷画质」支持实时预览和还原本次调整。点「完成」时，已有游戏专属设置的选项只对本游戏生效，其余保存到全局。
 
 ### 字体模糊和缺字分别怎么处理
 
@@ -21,9 +27,14 @@ Azahar-RF-GP 是基于 [Azahar RF](https://github.com/rfandango/azahar-rf) 的�
 | 提高分辨率后人物更清楚，文字边缘仍然模糊 | 找到图形设置里的 **HD 字体增强**。仅限 Vulkan，默认关闭。1.5 倍起可试锐化增强或笔画重建，2 倍及以上可选智慧重绘。关闭纹理滤镜，采样选游戏控制或线性，重启游戏后生效。 |
 | 有些汉字一直显示为问号或方框 | 长按游戏 → **专属字库**。可单独选 GP 内置中文、系统字库、导入的副本或数据目录中的字库包，重启游戏。使用游戏自带字库或特殊编码的文字可能仍会缺字。 |
 
-**智慧重绘** 可用系统字体重绘已识别字库中的汉字和常用标点，无需另外安装纹理包。目前仅支持部分游戏，支持范围有待进一步完善。识别不到时保留原字形，符合条件时使用笔画增强。重绘可能增加内存和 GPU 占用。
+**智慧重绘** 可重绘已识别字库中的汉字、假名和常用标点，英文字母和数字采用 Noto Sans Medium。改进部分全角标点共用字格时的显示，无需另外安装纹理包。目前仅支持部分游戏，支持范围有待进一步完善。识别不到时保留原字形，符合条件时使用笔画增强。重绘可能增加内存和 GPU 占用。
 
 专属字库优先于原有游戏设置。选择“沿用原有游戏设置”可恢复原先的选择。目录字库可放在用户目录的 `字库名/sysdata/shared_font.bin` 或 `字库名/nand/` 中。标准包按主机地区自动选择，简中、繁中和韩文字库也可单独固定。切换数据目录后请重新确认字库。
+
+### 即时存档与按键
+
+- **快速存档和快速读档**　默认不绑定。可在同一手柄或键盘上设置单键或最多四键的组合，直接操作快速存档槽。已绑定的按键会弹出提醒。为避免误操作，存读档组合不能相同或互相包含。
+- **存档预览**　在游戏内查看槽位状态和可用的缩略图。缩略图取自保存前后的画面，具体进度以存档为准。
 
 ### 布局和按键
 
@@ -32,6 +43,7 @@ Azahar-RF-GP 是基于 [Azahar RF](https://github.com/rfandango/azahar-rf) 的�
 
 ### 兼容性、内存和更新
 
+- 限制低内存设备上的 Vulkan 编译并发，改进纹理显存复用和跨倍率复制，减少游戏文件读取与帧率统计开销。
 - 改进部分加密游戏与 CIA 的识别、分块读取和安装兼容性。仍需提供有权使用的内容和所需数据。安装时的取消和异常恢复保留原有保护。
 - 减少重复的 Vulkan 管线查找，检查驱动缓存长度和设备信息，遇到异常缓存时尝试重新创建。系统报告总内存不超过 4 GiB 时，满足空闲时间和剩余空间条件才会释放闲置的纹理内存块。实际回收量取决于场景。
 - GitHub API 限流或连接异常时尝试通过本仓库的发布页面检查更新。支持中断续传及重试，安装前校验文件、版本、包名和签名。两种版本分别获取自己的 APK。
@@ -42,7 +54,7 @@ Azahar-RF-GP 是基于 [Azahar RF](https://github.com/rfandango/azahar-rf) 的�
 
 ### 验证范围
 
-1.1.1 的桌面回归共 136 例，131 例通过、5 例因缺少 DSP 固件跳过。已检查存档损坏和回滚、字库识别和回退、帧率切换、启动与会话切换。正式包尚未完成实体掌机回归，实际效果因游戏、字体、设备和驱动而异。
+1.1.2 的桌面回归共 155 项，150 项通过，5 项因缺少 DSP 固件跳过。反馈设备已用与正式包相同的原生核心复测《真女神转生 IV》的战斗菜单。实际效果因游戏、设备和驱动而异。
 
 ## 1.0.3 更新内容
 
@@ -75,7 +87,7 @@ Azahar-RF-GP 是基于 [Azahar RF](https://github.com/rfandango/azahar-rf) 的�
 
 | 分支 | 内容 |
 | --- | --- |
-| [performance](https://github.com/BaruaBee/Azahar-RF-GP/tree/performance) | GP 的开发分支。1.1.1 的源码见 [gp-v1.1.1](https://github.com/BaruaBee/Azahar-RF-GP/tree/gp-v1.1.1)。 |
+| [performance](https://github.com/BaruaBee/Azahar-RF-GP/tree/performance) | GP 的开发分支。1.1.2 的源码见 [gp-v1.1.2](https://github.com/BaruaBee/Azahar-RF-GP/tree/gp-v1.1.2)。 |
 | [main](https://github.com/BaruaBee/Azahar-RF-GP/tree/main) | 保留 [Compat2](https://github.com/BaruaBee/Azahar-RF-Plus-Compat2/releases/tag/compat2-settings-b36570a5a) 的代码和 RF 性能策略，适合做兼容性对照。 |
 | [upstream-rf](https://github.com/BaruaBee/Azahar-RF-GP/tree/upstream-rf) | 早期性能对照使用的 RF 原始提交 `b36570a5a`。1.0.3 已同步 RF 正式版 `32ffb2762` 的增量。 |
 
@@ -166,7 +178,7 @@ RF 已有异步编译与磁盘缓存。GP 调整了任务顺序、等待方式�
 普通版包名为 `io.github.rfandango.azahar`，Solo 为 `io.github.baruabee.azahar.gp`。请下载与原安装版本对应的 APK。若同时使用两种版本，请给 Solo 分配单独的用户目录。系统通常拒绝降级，若提示签名冲突，请先核对来源并备份，避免直接卸载。
 
 ```powershell
-Get-FileHash .\Azahar-RF-GP-1.1.1*arm64.apk -Algorithm SHA256
+Get-FileHash .\Azahar-RF-GP-1.1.2*arm64.apk -Algorithm SHA256
 ```
 
 两个发行包的内部版本号、签名证书和文件摘要见[版本与依赖清单](tools/rf-plus/baseline.json)。为延续此前的即时存档兼容性，发行包沿用了 1.0.2a 的原生核心修订标识 `b36570a5a`。自行编译时版本号、核心修订标识与签名可能不同。
