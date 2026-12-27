@@ -48,6 +48,10 @@ public:
         reset_output.store(true, std::memory_order_relaxed);
     }
 
+    /// Whether it was made for a present mode other than the speed limit asks for by now (one
+    /// that waits for the display at the normal speed, one that does not above it)
+    bool IsPresentModeOutdated() const;
+
     /// Native output: the share of the display's lines and columns the screens take up in the
     /// game's own pixels, for the images to be that much smaller; 0 for none. Any thread.
     void SetNativeScale(float scale);
@@ -207,6 +211,7 @@ private:
     bool reuse_surface = false;
     bool low_refresh_rate;
     bool verify_format{};
+    bool applied_low_latency = false;
 };
 
 } // namespace Vulkan

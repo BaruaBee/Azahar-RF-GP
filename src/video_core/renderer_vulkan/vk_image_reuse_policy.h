@@ -27,14 +27,14 @@ public:
     // Keep the normal byte reserve. When it is met, prefetch only if no
     // block can serve even one more large target. No VMA queries under the lock.
     static bool NeedsBlock(const auto& blocks, Size available, Size size, Size alignment,
-                           bool compact) {
+                           bool compact, Size capacity = ImagePoolPolicy::BlockBytes) {
         using namespace ImagePoolPolicy;
-        if (available < Reserve(size, compact)) {
+        if (available < Reserve(size, compact, capacity)) {
             return true;
         }
-        return size > BlockBytes / 4 &&
+        return size > capacity / 4 &&
                std::ranges::all_of(blocks, [&](const auto& block) {
-                   return CannotFit(BlockBytes - block.used, block.miss_size,
+                   return CannotFit(capacity - block.used, block.miss_size,
                                     block.miss_alignment, size, alignment);
                });
     }

@@ -97,7 +97,6 @@ class MainActivity :
             // load the global settings from the config file at program launch
             SettingsFile.loadGlobalSettings(CitraSettings.activeSettings)
             GamepadHelper.migrateGamepadSharedPrefsToActiveSettings()
-            SettingsFile.resetNativeExecutionOnce(CitraSettings.activeSettings)
         }
 
         ThemeUtil.themeChangeListener(this)
@@ -334,7 +333,6 @@ class MainActivity :
         (binding.navigationView as NavigationBarView).setupWithNavController(navController)
         SettingsFile.loadGlobalSettings(CitraSettings.activeSettings)
         GamepadHelper.migrateGamepadSharedPrefsToActiveSettings()
-        SettingsFile.resetNativeExecutionOnce(CitraSettings.activeSettings)
     }
 
     private fun setUpNavigation(savedInstanceState: Bundle?, navController: NavController) {
@@ -466,7 +464,7 @@ class MainActivity :
             }
 
             CitraDirectoryHelper(this@MainActivity, permissionsLost)
-                .showCitraDirectoryDialog(result, buttonState = {})
+                .showCitraDirectoryDialog(result)
         }
     }
 

@@ -33,6 +33,7 @@
 #include "core/hle/service/fs/archive.h"
 #include "core/hle/service/http/http_c.h"
 #include "core/hw/aes/key.h"
+#include "core/memory.h"
 
 SERIALIZE_EXPORT_IMPL(Service::HTTP::HTTP_C)
 SERIALIZE_EXPORT_IMPL(Service::HTTP::SessionData)
@@ -2324,7 +2325,11 @@ void HTTP_C::DecryptClCertA() {
     ClCertA.init = true;
 }
 
-URLReplacer::URLReplacer() {
+void URLReplacer::EnsureLoaded() const {
+    if (rules_loaded) {
+        return;
+    }
+    rules_loaded = true;
     const std::string path{fmt::format("{}/http_hle_replace_rules.txt",
                                        FileUtil::GetUserPath(FileUtil::UserPath::SysDataDir))};
 
@@ -2350,6 +2355,7 @@ URLReplacer::URLReplacer() {
 }
 
 bool URLReplacer::HasRule(const std::string& pattern) {
+    EnsureLoaded();
     for (const auto& rule : rules) {
         if (rule.pattern == pattern) {
             return true;
@@ -2359,6 +2365,7 @@ bool URLReplacer::HasRule(const std::string& pattern) {
 }
 
 bool URLReplacer::AddRule(const std::string& pattern, const std::string& replacement) {
+    EnsureLoaded();
     try {
         rules.push_back(Rule{
             .regex = boost::regex(pattern),
@@ -2372,6 +2379,7 @@ bool URLReplacer::AddRule(const std::string& pattern, const std::string& replace
 }
 
 bool URLReplacer::DeleteRule(const std::string& pattern) {
+    EnsureLoaded();
     const auto old_size = rules.size();
 
     std::erase_if(rules, [&](const Rule& rule) { return rule.pattern == pattern; });
@@ -2380,6 +2388,7 @@ bool URLReplacer::DeleteRule(const std::string& pattern) {
 }
 
 std::string URLReplacer::Apply(const std::string& url) const {
+    EnsureLoaded();
     std::string result = url;
 
     for (const auto& rule : rules) {
@@ -2396,6 +2405,7 @@ std::string URLReplacer::Apply(const std::string& url) const {
 }
 
 bool URLReplacer::Save() {
+    EnsureLoaded();
     const std::string path{fmt::format("{}/http_hle_replace_rules.txt",
                                        FileUtil::GetUserPath(FileUtil::UserPath::SysDataDir))};
 

@@ -14,6 +14,7 @@ def part(start, end):
 code = (jni / "launch_control.h").read_text(encoding="utf8").replace("#pragma once", "")
 code += r"""
 #include <cassert>
+#include <future>
 #include <iostream>
 #include <string>
 using jlong = long long;
@@ -34,11 +35,20 @@ struct Input { void DisableSensors(){} void EnableSensors(){} };
 Input* NDKMotionHandler() {return nullptr;}
 }
 bool shown;
+namespace Common::Hitches { void NotePaused(bool) {} }
+std::promise<void> sleeping;
+std::string events;
+void SetPlayTimeRunning(int, bool running) {
+    events += running ? 'T' : 't';
+    if (!running) sleeping.set_value();
+}
+struct Window { void PollEvents() { events += 'W'; } } test_window;
+auto* window = &test_window;
 bool HandleCoreError(LaunchControl::Ticket, R, const std::string&) {shown=true; return false;}
 #define LOG_ERROR(...)
 """
 code += part("static void WakeStoppedLaunch()", "\n}\n") + "\n}\n"
-code += part("void Java_org_citra_citra_1emu_NativeLibrary_stopEmulation(",
+code += part("void Java_org_citra_citra_1emu_NativeLibrary_unPauseEmulation(",
              "jboolean Java_org_citra_citra_1emu_NativeLibrary_isRunning(")
 code += r"""
 auto start() {return Java_org_citra_citra_1emu_NativeLibrary_prepareLaunch(nullptr,nullptr);}
@@ -50,9 +60,13 @@ struct Sim {
     std::string details;
     int* saves = nullptr;
     void ApplySettings() {}
+    Sim& DSP() {return *this;}
+    void SetOutputPaused(bool paused) {events += paused ? 'm' : 'M';}
+    void StartPerfInterval() {events += 'R';}
     bool SaveFailed() const {return saves && result == R::ErrorSavestate;}
     bool HasPendingSave() const {return saves && *saves == 0;}
     R RunLoop() {
+        events += 'F';
         if (HasPendingSave()) ++*saves;
         if (interrupt) stop(ticket);
         return result;
@@ -62,14 +76,32 @@ struct Sim {
 void ApplyQueuedSettings(Sim& s){s.ApplySettings();}
 R run(Sim system, int& diagnostic) {
     const auto ticket = system.ticket;
+    const int program_id = 1;
 """
-code += part("    while (!stop_run || system.HasPendingSave()) {", "        } else {\n            // Ensure no audio")
+code += part("    while (!stop_run || system.HasPendingSave()) {", "\n    return Core::System::ResultStatus::Success;")
 code += r"""
-        }
-    }
     return R::Success;
 }
 int main() {
+    for (bool cancel : {false, true}) {
+        const auto ticket = start();
+        Java_org_citra_citra_1emu_NativeLibrary_pauseEmulation(nullptr, nullptr);
+        assert(launches.Activate(ticket));
+        events.clear();
+        sleeping = {};
+        auto parked = sleeping.get_future();
+        auto worker = std::async(std::launch::async, [=] {
+            int diagnostic = 0;
+            return run({ticket, true, R::Success, ""}, diagnostic);
+        });
+        assert(parked.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        if (cancel) stop(ticket);
+        else Java_org_citra_citra_1emu_NativeLibrary_unPauseEmulation(nullptr, nullptr);
+        assert(worker.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        assert(worker.get() == R::Success);
+        // Mute, stop timer. Only resume polls the window, restarts timing and produces a frame.
+        assert(events == (cancel ? "mt" : "mtWTRMF"));
+    }
     const auto a=start(), b=start();
     stop(a);
     assert(launches.Activate(b));

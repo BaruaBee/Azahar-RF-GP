@@ -100,7 +100,7 @@ class Game(
 
         val extensions: Set<String> = HashSet(
             listOf(
-                "3dsx", "app", "axf", "cci", "cxi", "elf",
+                "3dsx", "app", "axf", "cci", "cxi", "elf", "cia", "zcia",
                 "z3dsx", "zcci", "zcxi", "bcci", "bcxi", "3ds", "z3ds"
             )
         )

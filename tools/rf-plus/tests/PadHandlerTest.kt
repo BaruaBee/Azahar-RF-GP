@@ -39,6 +39,53 @@ fun main() {
     }
     for (enhanced in listOf(false, true)) {
         scenario(enhanced) {
+            settings.setGlobal(Binding.HOTKEY_QUICKSAVE, Input(shortcut = listOf(773, 700), virtual = true))
+            settings.setGlobal(Binding.HOTKEY_QUICKLOAD, Input(shortcut = listOf(773, 701), virtual = true))
+            beginTouch()
+            check(!handleTouchButton(773, true, true))
+            handleKeyPress(KeyEvent(700))
+            handleKeyRelease(KeyEvent(700))
+            check(!handleTouchButton(700, true, false)) // Sliding onto A.
+            check(!handleTouchButton(700, false, false))
+            expect()
+            check(handleTouchButton(700, true, true))
+            check(handleTouchButton(700, true, true))
+            check(handleTouchButton(700, false, false))
+            expect(9900)
+            check(handleTouchButton(701, true, true))
+            check(handleTouchButton(701, false, false))
+            check(!handleTouchButton(773, false, false))
+            expect(9901)
+            beginTouch()
+            check(!handleTouchButton(701, true, true))
+            check(handleTouchButton(773, true, true))
+            expect(9901)
+            reset()
+            check(!handleTouchButton(701, true, true))
+            beginTouch() // Previous gesture was cancelled without a release.
+            check(!handleTouchButton(773, true, true))
+            running = false
+            handleTouchButton(700, true, true)
+            expect()
+        }
+        scenario(enhanced) {
+            settings.setGlobal(Binding.HOTKEY_QUICKSAVE, Input(shortcut = listOf(709, 700), virtual = true))
+            settings.setGlobal(Binding.HOTKEY_QUICKLOAD, Input(shortcut = listOf(709, 700)))
+            beginTouch()
+            handleTouchButton(709, true, true)
+            handleKeyPress(KeyEvent(700))
+            expect()
+            handleTouchButton(700, true, true)
+            handleKeyPress(KeyEvent(709))
+            expect(9900, 9901)
+            settings.setGlobal(Binding.HOTKEY_QUICKLOAD, Input(shortcut = listOf(700, 709, 705), virtual = true))
+            beginTouch()
+            for (button in listOf(700, 709, 705)) {
+                check(!handleTouchButton(button, true, true))
+            }
+            expect()
+        }
+        scenario(enhanced) {
             settings.setGlobal(Binding.HOTKEY_QUICKLOAD, Input(shortcut = listOf(96, 97)))
             settings.setOverride(Binding.HOTKEY_QUICKSAVE, Input(key = 96))
             handleKeyPress(KeyEvent(96))

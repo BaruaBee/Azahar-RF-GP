@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <INIReader.h>
 #include <sys/system_properties.h>
+#include "common/app_storage.h"
 #include "common/file_util.h"
 #include "common/logging/backend.h"
 #include "common/logging/log.h"
@@ -31,9 +32,70 @@
 #include "jni/default_ini.h"
 #include "jni/input_manager.h"
 
+namespace {
+using Enhancement = VideoCore::EnhancementPolicy;
+
+struct EnhancementSources {
+    const char* sampling = "default";
+    const char* filter = "default";
+    const char* font = "default";
+    int game_sampler = -1;
+    int game_hd = -1;
+};
+
+// Games can boot without opening the Android settings screen. Interpret each
+// file separately so an explicit game sampler always wins over a global preset.
+Enhancement::Preferences ReadEnhancement(const INIReader& ini, Enhancement::Preferences prefs,
+                                         int previous_sampler, bool filtered, bool game,
+                                         EnhancementSources& sources) {
+    const auto value = [&](const char* key, int fallback) {
+        return static_cast<int>(ini.GetInteger("Renderer", key, fallback));
+    };
+    const auto* layer = game ? "game" : "global";
+    const auto* legacy = game ? "game-legacy" : "global-legacy";
+    const int sampler = value("texture_sampling", -1);
+    const int level = value("gp_ui_hd_level", -1);
+    const bool has_smart = !ini.Get("Renderer", "gp_smart_2d", "").empty();
+    const bool smart = ini.GetBoolean("Renderer", "gp_smart_2d", false);
+    const int filter = value("texture_filter", -1);
+    if (game) {
+        sources.game_sampler = sampler;
+        sources.game_hd = level;
+    }
+    if (filter >= 0)
+        sources.filter = layer;
+    if ((has_smart || level >= 0) && sampler != Enhancement::GP) {
+        // 1.1.2 stored the HD level separately. A positive level alone must not
+        // replace an explicit global GP choice with its base sampler.
+        const bool manual = !smart && level >= 1 && level <= 6;
+        const bool inherit_gp = previous_sampler == Enhancement::GP && sampler < 0 &&
+                                manual && !has_smart && filter < 0;
+        const int inherited = previous_sampler == Enhancement::GP ? prefs.base : previous_sampler;
+        prefs = Enhancement::Legacy(prefs, sampler < 0 ? inherited : sampler, smart, level, filtered);
+        if (inherit_gp)
+            prefs.sampling = Enhancement::GP;
+        else
+            sources.sampling = sampler == prefs.sampling ? layer : legacy;
+        if (manual)
+            sources.font = legacy;
+    } else if (sampler >= 0) {
+        prefs.sampling = sampler;
+        sources.sampling = layer;
+    }
+    prefs.base = value("gp_base_sampling", prefs.base);
+    if (const int font = value("gp_font_mode", -1); font >= 0) {
+        prefs.font = font;
+        sources.font = layer;
+    }
+    prefs.sprites = value("gp_sprite_mode", prefs.sprites);
+    prefs.ai = value("gp_ai_mode", prefs.ai);
+    prefs.isolate = ini.GetBoolean("Renderer", "gp_atlas_isolation", prefs.isolate);
+    return prefs;
+}
+} // namespace
+
 Config::Config(u64 title_id) {
-    // TODO: Don't hardcode the path; let the frontend decide where to put the config files.
-    android_config_loc = FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "config.ini";
+    android_config_loc = AppStorage::ConfigDir() + "config.ini";
     std::string ini_buffer;
     FileUtil::ReadFileToString(true, android_config_loc, ini_buffer);
     if (!ini_buffer.empty()) {
@@ -147,10 +209,13 @@ Type Config::GetSettingFromKey(const std::string& group, const std::string& key,
         long value = (default_value && default_str == "")
                          ? static_cast<long>(*default_value)
                          : (default_str.empty() ? 0L : std::stol(default_str));
+        // Empty game entries inherit the global integer, just like SettingsFile.
+        // An explicit zero (e.g. disabling a texture filter) is still an override.
+        if (has_android) {
+            value = android_config->GetInteger(group, key, value);
+        }
         if (has_per_game) {
             value = per_game_config->GetInteger(group, key, value);
-        } else if (has_android) {
-            value = android_config->GetInteger(group, key, value);
         }
         return static_cast<Type>(value);
     } else if constexpr (std::is_same_v<Type, std::string>) {
@@ -169,6 +234,10 @@ Type Config::GetSettingFromKey(const std::string& group, const std::string& key,
     } else {
         static_assert(!sizeof(Type), "Unsupported type for GetSettingFromKey");
     }
+}
+
+bool Config::CompressCiaInstalls() {
+    return GetSetting("Storage", Settings::values.compress_cia_installs);
 }
 
 void Config::ReadValues() {
@@ -222,15 +291,41 @@ void Config::ReadValues() {
     ReadSetting("Renderer", Settings::values.use_disk_shader_cache);
     ReadSetting("Renderer", Settings::values.use_vsync);
     ReadSetting("Renderer", Settings::values.use_limit_frames_ahead_of_gpu);
+    ReadSetting("Renderer", Settings::values.latency_mode);
+    ReadSetting("Renderer", Settings::values.run_ahead_frames);
     ReadSetting("Renderer", Settings::values.use_skip_duplicate_frames);
     ReadSetting("Renderer", Settings::values.texture_filter);
 #ifdef GP_MEMORY1_EXPERIMENT
     Vulkan::UploadCapacity::initial_mib.store(
         GetSettingFromKey<int>("Renderer", "gp_lab_upload_buffer_mib", 512), std::memory_order_relaxed);
 #endif
-    const int ui_hd_level = GetSettingFromKey<int>("Renderer", "gp_ui_hd_level", 0);
-    Vulkan::UiHd::mode.store(Vulkan::UiHd::Resolve(ui_hd_level), std::memory_order_relaxed);
-    ReadSetting("Renderer", Settings::values.texture_sampling);
+    // A game may override only the filter. Interpret inherited legacy presets
+    // with that effective filter before applying any explicit game sampler.
+    const auto configured_filter = Settings::values.texture_filter.GetValue();
+    const bool filtered = configured_filter != Settings::TextureFilter::NoFilter;
+    Enhancement::Preferences prefs;
+    EnhancementSources sources;
+    int previous_sampler = 0;
+    if (android_config) {
+        prefs = ReadEnhancement(*android_config, {}, 0, filtered, false, sources);
+        previous_sampler = android_config->GetInteger("Renderer", "texture_sampling", 0);
+    }
+    if (per_game_config) {
+        prefs = ReadEnhancement(*per_game_config, prefs, previous_sampler, filtered, true, sources);
+    }
+    const auto selection = Enhancement::Resolve(
+        prefs, Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Vulkan);
+    Settings::values.texture_sampling = static_cast<Settings::TextureSampling>(selection.sampler);
+    if (selection.mode.enabled)
+        Settings::values.texture_filter = Settings::TextureFilter::NoFilter;
+    Vulkan::UiHd::mode.store(selection.mode, std::memory_order_relaxed);
+    LOG_INFO(Config, "[GP-Enhance] selection={} enabled={} base={} font={} sprites={} ai={} isolation={} "
+             "sampling_source={} filter_source={} font_source={} game_sampler={} "
+             "game_hd={} filter_configured={} filter_effective={}",
+             prefs.sampling, selection.mode.enabled, selection.sampler, prefs.font, prefs.sprites,
+             prefs.ai, prefs.isolate, sources.sampling, sources.filter, sources.font,
+             sources.game_sampler, sources.game_hd, static_cast<int>(configured_filter),
+             static_cast<int>(Settings::values.texture_filter.GetValue()));
     // (Per game only: the Mods screen writes them to the game's own file)
     ReadSetting("Mods", Settings::values.fps_mod);
     ReadSetting("Mods", Settings::values.external_mods);
@@ -255,7 +350,10 @@ void Config::ReadValues() {
     ReadSetting("Renderer", Settings::values.anaglyph_shader_name);
     ReadSetting("Renderer", Settings::values.shader_preset);
     ReadSetting("Renderer", Settings::values.filter_mode);
-    ReadSetting("Renderer", Settings::values.screen_upscaling);
+    const auto upscaling = GetSetting("Renderer", Settings::values.screen_upscaling);
+    Settings::values.screen_upscaling = upscaling <= Settings::ScreenUpscaling::Smooth
+                                            ? upscaling
+                                            : Settings::ScreenUpscaling::Filter;
     ReadSetting("Renderer", Settings::values.screen_upscaling_sharpness);
     ReadSetting("Renderer", Settings::values.screen_upscaling_bottom);
     ReadSetting("Renderer", Settings::values.screen_supersampling);
@@ -303,7 +401,7 @@ void Config::ReadValues() {
     ReadSetting("Layout", Settings::values.custom_portrait_bottom_height);
 
     // Storage
-    ReadSetting("Storage", Settings::values.compress_cia_installs);
+    Settings::values.compress_cia_installs = CompressCiaInstalls();
     ReadSetting("Storage", Settings::values.async_fs_operations);
 
     // Utility
@@ -445,6 +543,28 @@ void Config::Reload() {
 void Config::ApplyDrawSettings() {
     RFCompat::keep_twin_draws = GetSettingFromKey<bool>("Renderer", "keep_twin_draws", false);
     RFCompat::keep_all_draws = GetSettingFromKey<bool>("Renderer", "keep_all_draws", false);
+    RFCompat::precise_shader_math = GetSettingFromKey<bool>("Renderer", "gp_precise_shader_math", false);
+
+    // Log key precedence alongside the effective settings dump, never paths or raw INI text.
+    const auto source = [this](const char* group, const auto& setting) {
+        const auto& key = setting.GetLabel();
+        if (per_game_config && per_game_config->HasValue(group, key)) {
+            return "game";
+        }
+        return android_config && android_config->HasValue(group, key) ? "global" : "default";
+    };
+    LOG_INFO(Frontend,
+             "[GP-Config] sources cpu={} jit={} top={} bottom={} dynamic={} async_shaders={} "
+             "disk_shaders={} hw_shaders={} vsync={}",
+             source("Core", Settings::values.cpu_clock_percentage),
+             source("Core", Settings::values.use_cpu_jit),
+             source("Renderer", Settings::values.resolution_factor),
+             source("Renderer", Settings::values.bottom_resolution_factor),
+             source("Renderer", Settings::values.dynamic_resolution),
+             source("Renderer", Settings::values.async_shader_compilation),
+             source("Renderer", Settings::values.use_disk_shader_cache),
+             source("Renderer", Settings::values.use_hw_shader),
+             source("Renderer", Settings::values.use_vsync));
 }
 
 Service::APT::FontOverride::Choice Config::SharedFontSource() {
@@ -455,7 +575,7 @@ Service::APT::FontOverride::Choice Config::SharedFontSource() {
 // APT can reboot to another title without returning to RunCitra. Read just
 // the font setting here. Constructing Config would reapply unrelated settings.
 Service::APT::FontOverride::Choice Config::SharedFontForJump(u64 title_id) {
-    const auto base = FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir);
+    const auto base = AppStorage::ConfigDir();
     std::ostringstream name;
     name << "custom/" << std::uppercase << std::hex << std::setw(16) << std::setfill('0')
          << title_id << ".ini";
@@ -489,7 +609,7 @@ void Config::LoadPerGameConfig(u64 title_id) {
         return;
     }
 
-    const auto base = FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir);
+    const auto base = AppStorage::ConfigDir();
     per_game_config_loc = base + "custom/" + name + ".ini";
 
     std::string ini_buffer;

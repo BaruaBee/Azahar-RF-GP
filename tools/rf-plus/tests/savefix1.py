@@ -64,6 +64,8 @@ struct Exit {};
 bool Exists(const std::string& p) { ++probes; return disk.count(p) != 0; }
 bool Delete(const std::string& p) {
     assert(p != slot);
+    if (fault == "delete-failure") return false;
+    if (fault == "delete-noop") return true;
     if (p == bak && fault == "cleanup") return false;
     return disk.erase(p) != 0;
 }
@@ -432,6 +434,34 @@ void CheckGuard() {
     auto b=a;
     b.back()^=1;
     assert(slot==GetSaveStatePath(42,0,1));
+    // Use a different slot so the mock still rejects accidental deletion during save.
+    for (u32 id : {0u, 2u, 11u, StateBackup | 2u, StatePrevious | 2u}) {
+        const auto path=GetSaveStatePath(42,0,id);
+        disk={{GetSaveStatePath(42,0,2),a},{GetSaveStatePath(42,0,StateBackup | 2u),a},
+              {GetSaveStatePath(42,0,StatePrevious | 2u),a},{GetSaveStatePath(42,123,id),a}};
+        disk[path]=a;
+        const auto original=disk;
+        const auto token=InspectSlot(StateDirectory{},42,0,id).token;
+        assert(token>1);
+        for (u64 invalid : {u64{0},EmptySlot,token+1}) assert(!DeleteSaveState(42,0,id,invalid));
+        assert(!DeleteSaveState(42,0,0x300 | (id & 255),token));
+        assert(!DeleteSaveState(42,0,12,token));
+        assert(!DeleteSaveState(43,0,id,token));
+        for (auto error : {"read","delete-failure","delete-noop"}) {
+            fault=error;
+            assert(!DeleteSaveState(42,0,id,token) && disk==original);
+        }
+        fault.clear();
+        disk[path]=b;
+        assert(!DeleteSaveState(42,0,id,token) && disk.at(path)==b);
+        disk[path]=a;
+        assert(DeleteSaveState(42,0,id,token));
+        auto remaining=original;
+        remaining.erase(path);
+        assert(disk==remaining && !DeleteSaveState(42,0,id,token));
+        assert(DeleteSaveState(42,123,id,token));
+    }
+    std::cout<<"Explicit delete: live, quick, legacy, movie, recovery, stale token and storage failures passed\n";
     for (bool fs : {true,false}) {
         atomic=fs;
         fault.clear();

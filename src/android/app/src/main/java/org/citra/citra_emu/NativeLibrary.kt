@@ -209,7 +209,7 @@ object NativeLibrary {
 
     // Create the config.ini file.
     external fun createConfigFile()
-    external fun createLogFile()
+    external fun initUserStorage(filename: String, profile: String)
     external fun logUserDirectory(directory: String)
 
     /**
@@ -256,7 +256,7 @@ object NativeLibrary {
         }
     }
 
-    external fun run(path: String, launch: Long, startupSlot: Int): Int
+    external fun run(path: String, launch: Long, startupSlot: Int, externalContent: Array<String>): Int
 
     // Surface Handling
     external fun surfaceChanged(surf: Surface)
@@ -303,6 +303,8 @@ object NativeLibrary {
      */
     external fun getPerfStats(): DoubleArray
 
+    external fun getScreenFilterStatus(): Int
+
     /**
      * Turns the tracking of hitches on or off. It is only needed while their overlay is shown.
      */
@@ -342,6 +344,19 @@ object NativeLibrary {
     external fun swapScreens(swapScreens: Boolean, rotation: Int)
 
     /**
+     * Reports the primary display's active refresh rate and maximum supported refresh rate
+     * (in Hz) so the Vulkan renderer can determine whether direct front-buffer scanout has a
+     * wide enough blanking porch.
+     */
+    external fun setDisplayRefreshInfo(activeHz: Float, maxSupportedHz: Float)
+
+    /**
+     * Reports the secondary display's active refresh rate and maximum supported refresh rate
+     * (in Hz), or (0, 0) when detached / on the hidden virtual display.
+     */
+    external fun setSecondaryDisplayRefreshInfo(activeHz: Float, maxSupportedHz: Float)
+
+    /**
      * Sets how the screens are brought to the size they are shown in, from the next frame on.
      */
     external fun setScreenUpscaling(
@@ -352,6 +367,12 @@ object NativeLibrary {
         supersampling: Boolean,
         resolutionQuarters: Int
     )
+
+    /**
+     * Updates the latency mode and run-ahead frame count live from the next frame on without
+     * reloading all settings.
+     */
+    external fun setLatencySettings(latencyMode: Int, runAheadFrames: Int)
 
     /**
      * Opens Vulkan with the given driver in place of the system's, if there is one. With
@@ -387,11 +408,8 @@ object NativeLibrary {
 
     external fun disableTemporaryFrameLimit()
 
-    external fun playTimeManagerInit()
-    external fun playTimeManagerStart(titleId: Long)
-    external fun playTimeManagerStop()
+    external fun playTimeManagerInit(active: Boolean)
     external fun playTimeManagerGetPlayTime(titleId: Long): Long
-    external fun playTimeManagerGetCurrentTitleId(): Long
 
     private external fun uninstallTitle(titleId: Long, mediaType: Int): Boolean
     fun uninstallTitle(titleId: Long, mediaType: Game.MediaType): Boolean =
@@ -497,6 +515,15 @@ object NativeLibrary {
                 canContinue = true
             }
 
+            CoreError.ErrorSavestateUnrecoverable -> {
+                title = emulationActivity.getString(R.string.save_load_error)
+                message = emulationActivity.getString(
+                    R.string.savestate_unrecoverable_message,
+                    TextUtils.htmlEncode(details)
+                )
+                canContinue = false
+            }
+
             CoreError.ErrorArticDisconnected -> {
                 title = emulationActivity.getString(R.string.artic_base)
                 message = emulationActivity.getString(R.string.artic_server_comm_error)
@@ -535,7 +562,12 @@ object NativeLibrary {
 
             CoreError.ErrorUnknown -> {
                 title = emulationActivity.getString(R.string.fatal_error)
-                message = emulationActivity.getString(R.string.fatal_error_message)
+                val baseMessage = emulationActivity.getString(R.string.fatal_error_message)
+                message = if (details.isNotEmpty()) {
+                    "$baseMessage<br/><br/>${TextUtils.htmlEncode(details)}"
+                } else {
+                    baseMessage
+                }
                 canContinue = true
             }
 
@@ -864,6 +896,10 @@ object NativeLibrary {
     external fun getSavestateInfo(quickOnly: Boolean = false): Array<SaveStateInfo>?
 
     external fun getSavestateInfoForTitle(titleId: Long): Array<SaveStateInfo>?
+
+    external fun deleteSaveState(
+        titleId: Long, movieId: Long, request: Int, expected: Long, generation: Long
+    ): Boolean
 
     external fun getStateGeneration(): Long
 
@@ -1219,6 +1255,7 @@ object NativeLibrary {
         ShutdownRequested(16, R.string.core_error_shutdown_requested),
         ErrorUnknown(17, R.string.core_error_unknown),
         ErrorShaderCacheCrash(18, R.string.core_error_shader_cache_crash),
+        ErrorSavestateUnrecoverable(19, R.string.core_error_savestate),
         DeviceLost(1001, R.string.compat_device_lost),
         BufferLimit(1002, R.string.compat_buffer_limit),
         DriverError(1003, R.string.compat_driver_error),
@@ -1307,27 +1344,16 @@ object NativeLibrary {
         // slot is an opaque load request. Its upper bits distinguish recovery copies.
         var slot = 0
         var token = 0L
+        var movieId = 0L
         var unavailable = false
         var buildMismatch = false
+        var revisionMismatch = false
         var time: Date? = null
         val baseSlot get() = slot and 0xff
         val isRecovery get() = slot != baseSlot
         val isReadable get() = !unavailable && !buildMismatch && baseSlot <= SAVESTATE_SLOT_COUNT && (slot ushr 8) in 0..2
-
-        fun label(context: Context): String {
-            val text = if (baseSlot == QUICKSAVE_SLOT) {
-                context.getString(R.string.emulation_occupied_quicksave_slot, time)
-            } else {
-                context.getString(R.string.emulation_occupied_state_slot, baseSlot, time)
-            }
-            return when (slot ushr 8) {
-                1 -> context.getString(R.string.state_backup_label, text)
-                2 -> context.getString(R.string.state_previous_label, text)
-                else -> if (slot == SAVESTATE_SLOT_COUNT) {
-                    context.getString(R.string.state_legacy_label, text)
-                } else text
-            }
-        }
+        var riskFlags = 0
+        var warningSummary = ""
     }
 
     /**

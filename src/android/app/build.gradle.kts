@@ -25,6 +25,11 @@ val abiFilter = listOf("arm64-v8a")
 // Optional side-by-side APK. The Java/JNI namespace and vanilla storage API stay unchanged.
 val gpStandalone = providers.gradleProperty("gpStandalone").orNull == "true"
 val gpPerfLab = providers.gradleProperty("gpPerfLab").orNull == "true"
+// Keep the RC package stable across candidates. Removing the RC tag restores
+// the release IDs, labels and signing configuration together.
+val gpVersion = "1.1.2-gp-097eb754f-rc-internal"
+val gpRc = "-rc" in gpVersion
+val separateRc = gpRc && providers.gradleProperty("gpUpgradeCandidate").orNull != "true"
 
 val downloadedJniLibsPath = "${layout.buildDirectory.get().asFile.path}/downloadedJniLibs"
 
@@ -82,8 +87,8 @@ android {
         applicationId = "org.azahar_emu.azahar"
         minSdk = 29
         targetSdk = 37
-        versionCode = maxOf(34569418, autoVersion)
-        versionName = "1.1.2-gp-333d9c782" + if (gpPerfLab) "-perflab2" else ""
+        versionCode = maxOf(34588645, autoVersion)
+        versionName = gpVersion + if (gpPerfLab) "-perflab2" else ""
 
         ndk {
             //noinspection ChromeOsAbiSupport
@@ -116,7 +121,7 @@ android {
         buildConfigField("String", "BRANCH", "\"${getBranch()}\"")
     }
 
-    val keystoreFile = System.getenv("ANDROID_KEYSTORE_FILE")
+    val keystoreFile = if (gpRc) null else System.getenv("ANDROID_KEYSTORE_FILE")
     if (keystoreFile != null) {
         signingConfigs {
             create("release") {
@@ -238,6 +243,7 @@ android {
             dimension = "version"
             versionNameSuffix = if (gpStandalone) "-solo" else "-vanilla"
             applicationId = if (gpStandalone) "io.github.baruabee.azahar.gp" else "io.github.rfandango.azahar"
+            if (separateRc) applicationIdSuffix = ".rc"
         }
         register("googlePlay") {
             dimension = "version"
@@ -254,7 +260,10 @@ android {
     }
 
     sourceSets {
-        if (gpStandalone) {
+        if (separateRc) {
+            val labels = if (gpStandalone) "gpStandaloneRc" else "gpRc"
+            maybeCreate("vanillaRelease").res.srcDir("src/$labels/res")
+        } else if (gpStandalone) {
             maybeCreate("vanillaRelease").res.srcDir("src/gpStandalone/res")
         }
         named("main") {

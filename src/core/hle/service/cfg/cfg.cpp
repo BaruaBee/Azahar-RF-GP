@@ -18,6 +18,7 @@
 #include "common/string_util.h"
 #include "common/swap.h"
 #include "core/core.h"
+#include "core/run_ahead_checkpoint_context.h"
 #include "core/file_sys/archive_systemsavedata.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/file_backend.h"
@@ -36,16 +37,25 @@
 #include "citra_libretro/core_settings.h"
 #endif
 
-SERVICE_CONSTRUCT_IMPL(Service::CFG::Module)
+SERVICE_CONSTRUCT_DESERIALIZE_IMPL(Service::CFG::Module)
 SERIALIZE_EXPORT_IMPL(Service::CFG::Module)
 
 namespace Service::CFG {
 
+void Module::MoveConfigStateFrom(Module& other) {
+    cfg_config_file_buffer = other.cfg_config_file_buffer;
+    cfg_system_save_data_archive = std::move(other.cfg_system_save_data_archive);
+    mcu_data = other.mcu_data;
+    artic_client = other.artic_client;
+}
+
 template <class Archive>
 void Module::serialize(Archive& ar, const unsigned int) {
     DEBUG_SERIALIZATION_POINT;
-    ar & cfg_config_file_buffer;
-    ar & cfg_system_save_data_archive;
+    if (!Core::RunAheadCheckpointContext::IsActive()) {
+        ar & cfg_config_file_buffer;
+        ar & cfg_system_save_data_archive;
+    }
     ar & mac_address;
     ar & load_savegame_res.raw;
     ar & preferred_region_code;
@@ -1062,6 +1072,14 @@ Module::Module(Core::System& system_) : system(system_) {
     }
 }
 
+Module::Module(Core::System& system_, Service::DeserializeTag) : system(system_) {
+    // The MCU data is not part of a save state. A Run-Ahead rollback hands it over from the
+    // previous module instead, see MoveConfigStateFrom.
+    if (!Core::RunAheadCheckpointContext::IsActive()) {
+        LoadMCUConfig();
+    }
+}
+
 Module::~Module() = default;
 
 /// Checks if the language is available in the chosen region, and returns a proper one
@@ -1138,6 +1156,34 @@ void Module::SaveMacAddress() {
     mac_address_file.WriteBytes(mac_address.data(), mac_address.size());
 }
 
+void LogGuestConfig(Core::System& system) {
+    // GetModule(system) would create a temporary CFG if a title uses LLE.
+    if (const auto cfg = system.ServiceManager().GetService<Module::Interface>("cfg:u")) {
+        cfg->GetModule()->LogGuestConfig();
+    }
+}
+
+void Module::LogGuestConfig() const {
+    // Region selection is lazy. Never trigger it, repair missing blocks or read identity data
+    // for diagnostics. -1 means the game has not selected a region or language is unavailable.
+    const auto setting = Settings::values.region_value.GetValue();
+    const bool automatic = setting == Settings::REGION_VALUE_AUTO_SELECT;
+    const auto region = automatic && preferred_region_chosen ? static_cast<s32>(preferred_region_code)
+                                                             : setting;
+    int language = -1;
+    if (load_savegame_res.IsSuccess()) {
+        const auto* config = reinterpret_cast<const SaveFileConfig*>(cfg_config_file_buffer.data());
+        for (const auto& entry : config->block_entries) {
+            if (entry.block_id == LanguageBlockID && entry.size == 1) {
+                language = static_cast<u8>(entry.offset_or_data);
+                break;
+            }
+        }
+    }
+    LOG_INFO(Service_CFG, "[GP-Guest] auto={} region={} language={} new3ds={}", automatic, region,
+             language, system.GetNumCores() == 4);
+}
+
 void Module::UpdatePreferredRegionCode() {
     if (preferred_region_chosen || !system.IsPoweredOn()) {
         return;
@@ -1166,6 +1212,7 @@ void Module::UpdatePreferredRegionCode() {
                     current_language, adjusted_language);
         SetSystemLanguage(adjusted_language);
     }
+    LogGuestConfig();
 }
 
 void Module::SetUsername(const std::u16string& name) {

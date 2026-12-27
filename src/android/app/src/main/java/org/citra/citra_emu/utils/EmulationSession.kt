@@ -6,10 +6,24 @@ package org.citra.citra_emu.utils
 internal class EmulationSession private constructor(val id: Long) {
     private enum class Stage { STARTING, READY_PENDING, READY, ENDED }
     private var stage = Stage.STARTING
+    enum class Action { NONE, START, PAUSE, RESUME }
     private var dispatched = false
+    var manualPause = false
+    var running = false
+        private set
     private var pendingExit = 0
     private var pendingStateError: String? = null
     private var resumeSlot: Int? = null
+
+    // Retained on rotation, discarded on relaunch or a change of native title.
+    private var overwriteGeneration = 0L
+
+    fun skipsOverwrite(generation: Long) =
+        canAcceptRequests && generation != 0L && generation == overwriteGeneration
+
+    fun rememberOverwrite(generation: Long) {
+        overwriteGeneration = generation
+    }
 
     var resumeGeneration = 0L
         private set
@@ -24,7 +38,7 @@ internal class EmulationSession private constructor(val id: Long) {
     }
 
     fun takeResumeLoad(): Int? {
-        if (!active || stage != Stage.READY) return null
+        if (!active || stage != Stage.READY || !running) return null
         return resumeSlot.also { resumeSlot = null }
     }
 
@@ -38,10 +52,16 @@ internal class EmulationSession private constructor(val id: Long) {
     val ended get() = stage == Stage.ENDED
     val canAcceptRequests get() = active && !ended
 
-    fun claimWorker(): Boolean {
-        if (!canAcceptRequests || dispatched) return false
+    // The old and new view can see surface and lifecycle events in either order.
+    fun transition(resumed: Boolean, surfaceReady: Boolean, confirmingExit: Boolean): Action {
+        if (!canAcceptRequests) return Action.NONE
+        val next = resumed && surfaceReady && !manualPause && !confirmingExit
+        if (next == running) return Action.NONE
+        running = next
+        if (!running) return Action.PAUSE
+        if (dispatched) return Action.RESUME
         dispatched = true
-        return true
+        return Action.START
     }
 
     fun stop(): Boolean {

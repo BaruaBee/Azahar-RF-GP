@@ -577,16 +577,17 @@ class GameAdapter(
                     Toast.makeText(context, R.string.no_savestates, Toast.LENGTH_SHORT).show()
                     return@launch
                 }
-                statePicker = StateCards.show(
-                    context, game.titleId, all, loadOnly = true, onDismiss = { statePicker = null }
+                statePicker = StateCards(context, game.titleId, all).show(
+                    onDismiss = { statePicker = null }
                 ) { _, request, _ ->
-                    if (!bottomSheetDialog.isShowing || !view.isAttachedToWindow) return@show
+                    if (!bottomSheetDialog.isShowing || !view.isAttachedToWindow) return@show false
                     preferences.edit()
                         .putLong(game.keyLastPlayedTime, System.currentTimeMillis())
                         .apply()
                     bottomSheetDialog.dismiss()
                     val action = HomeNavigationDirections.actionGlobalEmulationActivity(game, request)
                     view.findNavController().navigate(action)
+                    true
                 }
             }
         }

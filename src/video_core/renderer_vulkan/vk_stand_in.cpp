@@ -9,6 +9,7 @@
 #include <vector>
 #include <fmt/format.h>
 
+#include "common/app_storage.h"
 #include "common/common_paths.h"
 #include "common/file_util.h"
 #include "common/hash.h"
@@ -42,7 +43,8 @@ static_assert(Pica::Shader::Generator::ATTRIBUTE_COLOR == 1 &&
               Pica::Shader::Generator::ATTRIBUTE_TEXCOORD0_W == 5 &&
               Pica::Shader::Generator::ATTRIBUTE_NORMQUAT == 6 &&
               Pica::Shader::Generator::ATTRIBUTE_VIEW == 7 &&
-              Pica::Shader::Generator::ATTRIBUTE_W_DEPTH == 8);
+              Pica::Shader::Generator::ATTRIBUTE_W_DEPTH == 8 &&
+              Pica::Shader::Generator::ATTRIBUTE_TANGENT == 9);
 
 // Where each value a combiner stage can take is among the shader's `values`, four floats each
 constexpr s32 VALUE_PRIMARY_COLOR = 0;
@@ -235,6 +237,7 @@ s32 AlphaTestMask(Pica::FramebufferRegs::CompareFunc func) {
 StandIn::StandIn(const Instance& instance_, bool fast_mode_)
     : instance{instance_}, fast_mode{fast_mode_}, worker{1, "Stand-in shaders"} {
     const bool barycentric = instance.IsFragmentShaderBarycentricSupported();
+    const bool tangent_basis = !instance.UseGeometryShaders() && !barycentric;
 
     // The file of what this driver made of this shader text
     {
@@ -246,9 +249,8 @@ StandIn::StandIn(const Instance& instance_, bool fast_mode_)
             u64{instance.OwnDriverVersion()},
             Common::ComputeHash64(HostShaders::VULKAN_STAND_IN_FRAG.data(),
                                   HostShaders::VULKAN_STAND_IN_FRAG.size()),
-            u64{barycentric}, u64{fast_mode});
-        driver_cache_path = FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) + "vulkan" +
-                            DIR_SEP + "pipeline" + DIR_SEP +
+            u64{barycentric}, u64{tangent_basis}, u64{fast_mode});
+        driver_cache_path = AppStorage::VulkanDir() + "pipeline" + DIR_SEP +
                             fmt::format("stand_in-{:016X}.bin", key);
         std::vector<u8> data;
         if (FileUtil::IOFile file{driver_cache_path, "rb"}; file.IsOpen()) {
@@ -284,9 +286,8 @@ StandIn::StandIn(const Instance& instance_, bool fast_mode_)
     const u64 spv_key = Common::HashCombine(
         Common::ComputeHash64(HostShaders::VULKAN_STAND_IN_FRAG.data(),
                               HostShaders::VULKAN_STAND_IN_FRAG.size()),
-        u64{barycentric}, u64{NUM_VARIANTS}, u64{fast_mode});
-    const std::string spv_cache_path = FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) +
-                                       "vulkan" + DIR_SEP + "pipeline" + DIR_SEP +
+        u64{barycentric}, u64{tangent_basis}, u64{NUM_VARIANTS}, u64{fast_mode});
+    const std::string spv_cache_path = AppStorage::VulkanDir() + "pipeline" + DIR_SEP +
                                        fmt::format("stand_in_spv-{:016X}.bin", spv_key);
     std::array<std::vector<u32>, NUM_VARIANTS> cached_spirv;
     bool spirv_cache_hit = false;
@@ -339,7 +340,7 @@ StandIn::StandIn(const Instance& instance_, bool fast_mode_)
         shaders[variant] = std::make_unique<Shader>(instance);
         Shader* const shader = shaders[variant].get();
         // Compiled by the worker, or by the build of a pipeline that comes to need it before
-        shader->compile = [this, shader, variant, barycentric, built_spirv] {
+        shader->compile = [this, shader, variant, barycentric, tangent_basis, built_spirv] {
             [[maybe_unused]] const auto start = ShaderTiming::Clock::now();
             u32 tex0_kind = 0;
             u32 writes_depth = 0;
@@ -390,13 +391,15 @@ StandIn::StandIn(const Instance& instance_, bool fast_mode_)
             }
             const std::string code =
                 fmt::format("#version 450 core\n#define TEX0_KIND {}\n#define WRITES_DEPTH {}\n"
-                            "#define BARYCENTRIC {}\n#define REAL_BRANCHES 1\n"
+                            "#define BARYCENTRIC {}\n#define TANGENT_BASIS {}\n"
+                            "#define REAL_BRANCHES 1\n"
                             "#define SHADOW_TARGET {}\n#define LIT {}\n#define HALF 1\n"
                             "#define PROCTEX {}\n#define OWN_PIXEL {}\n"
                             "#define BLEND_EMUL {}\n#define CUSTOM_NORMAL {}\n"
                             "#define FAST_STAND_IN {}\n",
-                            tex0_kind, writes_depth, barycentric ? 1 : 0, shadow_target, lit,
-                            proctex, own_pixel, blend_emul, custom_normal, fast_mode ? 1 : 0) +
+                            tex0_kind, writes_depth, barycentric ? 1 : 0, tangent_basis ? 1 : 0,
+                            shadow_target, lit, proctex, own_pixel, blend_emul, custom_normal,
+                            fast_mode ? 1 : 0) +
                 std::string{HostShaders::VULKAN_STAND_IN_FRAG};
             std::vector<u32> spirv = CompileGLSL(code, vk::ShaderStageFlagBits::eFragment);
             if (spirv.empty()) {
@@ -935,8 +938,11 @@ bool StandInConfigure(const FSConfig& fs, const Pica::Shader::UserConfig& user,
             config.units[0].x = 1;
         }
     }
-    if (texture.IsBoundedSprite()) {
-        config.units[0].w = texture.ui_hd == Pica::Shader::TextureConfig::FilteredSprite ? 3 : 2;
+    using Key = Pica::Shader::TextureConfig;
+    if (texture.IsSpriteBatch()) {
+        config.units[0].w = texture.ui_hd == Key::FilteredBatch ? 5 : 4;
+    } else if (texture.IsBoundedSprite() || texture.ReconstructSprite()) {
+        config.units[0].w = texture.ui_hd == Key::FilteredSprite ? 3 : 2;
     } else {
         config.units[0].w = texture.shadow_texture_orthographic ? 1 : 0;
     }

@@ -18,7 +18,6 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
 import androidx.core.widget.doOnTextChanged
-import androidx.documentfile.provider.DocumentFile
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.Lifecycle
@@ -370,22 +369,11 @@ class HomeSettingsFragment : Fragment() {
 
     private fun sendLog(saved: java.io.File?) {
         val app = requireContext().applicationContext
-        val launched = Log.gameLaunched
         shareJob = viewLifecycleOwner.lifecycleScope.launch {
             try {
                 val uri = withContext(Dispatchers.IO) {
-                    if (saved != null) {
-                        val snapshot = createLogSnapshot(app.cacheDir, true) { saved.inputStream() }
-                            ?: return@withContext null
-                        return@withContext FileProvider.getUriForFile(
-                            app, "${app.packageName}.sharedlogs", snapshot
-                        )
-                    }
-                    Log.flush()
-                    val logs = DocumentFile.fromTreeUri(app, PermissionsHandler.citraDirectory)
-                        ?.findFile("log") ?: return@withContext null
-                    val file = createLogSnapshot(app.cacheDir, launched) { name ->
-                        logs.findFile(name)?.let { app.contentResolver.openInputStream(it.uri) }
+                    val file = createLogSnapshot(app.cacheDir) {
+                        saved?.inputStream() ?: Log.openForSharing()
                     } ?: return@withContext null
                     FileProvider.getUriForFile(app, "${app.packageName}.sharedlogs", file)
                 }

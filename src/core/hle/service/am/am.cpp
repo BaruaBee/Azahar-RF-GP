@@ -55,10 +55,11 @@
 #include "core/hw/unique_data.h"
 #include "core/loader/loader.h"
 #include "core/loader/smdh.h"
+#include "core/memory.h"
 #include "core/nus_download.h"
 
 SERIALIZE_EXPORT_IMPL(Service::AM::Module)
-SERVICE_CONSTRUCT_IMPL(Service::AM::Module)
+SERVICE_CONSTRUCT_DESERIALIZE_IMPL(Service::AM::Module)
 
 namespace Service::AM {
 
@@ -166,7 +167,7 @@ public:
     std::vector<CryptoPP::SHA256> staged_hash;
 };
 
-NCCHCryptoFile::NCCHCryptoFile(const std::string& out_file, bool encrypted_content) {
+NCCHCryptoFile::NCCHCryptoFile(const std::string& out_file, bool encrypted_content, bool compress) {
     if (encrypted_content) {
         // A console unique crypto file is used to store the decrypted NCCH file. This is done
         // to prevent Azahar being used as a tool to download easy shareable decrypted contents
@@ -177,7 +178,7 @@ NCCHCryptoFile::NCCHCryptoFile(const std::string& out_file, bool encrypted_conte
         file = std::make_unique<FileUtil::IOFile>(out_file, "wb");
     }
 
-    if (Settings::values.compress_cia_installs) {
+    if (compress) {
         std::array<u8, 4> magic = {'N', 'C', 'C', 'H'};
         file = std::make_unique<FileUtil::Z3DSWriteIOFile>(
             std::move(file), magic, FileUtil::Z3DSWriteIOFile::DEFAULT_FRAME_SIZE);
@@ -227,6 +228,7 @@ void NCCHCryptoFile::Write(const u8* buffer, std::size_t length) {
         if (!ncch_header.no_crypto) {
             if (!decryption_authorized) {
                 LOG_ERROR(Service_AM, "Blocked unauthorized encrypted CIA installation.");
+                is_encrypted_error = true;
                 is_error = true;
                 return;
             }
@@ -849,9 +851,10 @@ ResultVal<std::size_t> CIAFile::WriteContentData(u64 offset, std::size_t length,
                     }
                 }
                 current_content_index = static_cast<u16>(i);
-                current_content_file =
-                    std::make_unique<NCCHCryptoFile>(content_file_paths[i],
-                                                      decryption_authorized && !plus_local);
+                const bool compress =
+                    transaction ? compress_staged : Settings::values.compress_cia_installs.GetValue();
+                current_content_file = std::make_unique<NCCHCryptoFile>(
+                    content_file_paths[i], decryption_authorized && !plus_local, compress);
                 current_content_file->decryption_authorized = decryption_authorized;
                 if (read_back) {
                     current_content_file->on_output = [this, i](const u8* bytes, std::size_t n) {
@@ -1194,8 +1197,9 @@ ResultVal<std::size_t> CIAFile::WriteContentDataIndexed(u16 content_index, u64 o
         }
 
         current_content_index = content_index;
-        current_content_file = std::make_unique<NCCHCryptoFile>(content_file_paths[content_index],
-                                                                decryption_authorized);
+        current_content_file = std::make_unique<NCCHCryptoFile>(
+            content_file_paths[content_index], decryption_authorized,
+            Settings::values.compress_cia_installs.GetValue());
         current_content_file->decryption_authorized = decryption_authorized;
 
         current_content_install_result.type = InstallResult::Type::APP;
@@ -1229,10 +1233,16 @@ ResultVal<std::size_t> CIAFile::WriteContentDataIndexed(u16 content_index, u64 o
 
     file.Write(temp.data(), temp.size());
     if (file.IsError()) {
-        // This can never happen in real HW
-        current_content_install_result.result =
-            Result(ErrCodes::InvalidImportState, ErrorModule::AM, ErrorSummary::InvalidState,
-                   ErrorLevel::Permanent);
+        if (file.IsEncryptedError()) {
+            current_content_install_result.result =
+                Result(ErrorDescription::NotAuthorized, ErrorModule::AM, ErrorSummary::InvalidState,
+                       ErrorLevel::Permanent);
+        } else {
+            // This can never happen in real HW
+            current_content_install_result.result =
+                Result(ErrCodes::InvalidImportState, ErrorModule::AM, ErrorSummary::InvalidState,
+                       ErrorLevel::Permanent);
+        }
         install_results.push_back(current_content_install_result);
         return current_content_install_result.result;
     }
@@ -1570,8 +1580,8 @@ bool BundleCIAHandler::RegisterBundle(const std::string& filename) {
             if (FileUtil::Z3DSReadIOFile::GetUnderlyingFileMagic(sub_file.get()) != std::nullopt) {
                 sub_file = std::make_unique<FileUtil::Z3DSReadIOFile>(std::move(sub_file));
             }
-            cia_containers.emplace_back();
-            auto res = cia_containers.back().Load(std::move(sub_file));
+            auto& cia = cia_containers.emplace_back().cia;
+            auto res = cia.Load(std::move(sub_file));
             if (res != Loader::ResultStatus::Success) {
                 LOG_ERROR(Service_AM, "Failed to parse bundled cia file {}: (error {})", f.name,
                           res);
@@ -1579,8 +1589,7 @@ bool BundleCIAHandler::RegisterBundle(const std::string& filename) {
                 deleted_contents.clear();
                 return false;
             }
-            if (cia_containers.back().GetTitleMetadata().HasEncryptedContent(
-                    cia_containers.back().GetHeader())) {
+            if (cia.GetTitleMetadata().HasEncryptedContent(cia.GetHeader())) {
                 LOG_ERROR(Service_AM, "Bundle contains encrypted cia file {}", f.name);
                 cia_containers.clear();
                 deleted_contents.clear();
@@ -1593,36 +1602,56 @@ bool BundleCIAHandler::RegisterBundle(const std::string& filename) {
 
 std::vector<std::pair<u64, FS::MediaType>> BundleCIAHandler::List() const {
     std::vector<std::pair<u64, FS::MediaType>> ret;
-    for (auto& c : cia_containers) {
-        u64 title_id = c.GetTitleMetadata().GetTitleID();
+    for (const auto& entry : cia_containers) {
+        u64 title_id = entry.cia.GetTitleMetadata().GetTitleID();
         ret.push_back({title_id, Service::AM::GetTitleMediaType(title_id)});
     }
     return ret;
 }
 
-bool BundleCIAHandler::HasTitle(u64 title_id, FS::MediaType mediatype, u64 content_index) const {
-    for (auto& c : cia_containers) {
-        if (c.GetTitleMetadata().GetTitleID() == title_id &&
-            Service::AM::GetTitleMediaType(title_id) == mediatype &&
-            (content_index == std::numeric_limits<u64>::max() ||
-             content_index < c.GetTitleMetadata().GetContentCount())) {
-            return true;
+// The AM and FS interfaces use the on-console index. TMD records are packed, even
+// for titles that skip indices. Most titles take the direct lookup.
+static std::optional<std::size_t> ContentPosition(const FileSys::TitleMetadata& tmd, u64 index) {
+    if (index < tmd.GetContentCount() && tmd.GetContentIndex(index) == index) {
+        return index;
+    }
+    for (std::size_t pos = 0; pos < tmd.GetContentCount(); ++pos) {
+        if (tmd.GetContentIndex(pos) == index) {
+            return pos;
         }
     }
-    return false;
+    return std::nullopt;
+}
+
+const BundleCIAHandler::Entry* BundleCIAHandler::FindEntry(u64 title_id,
+                                                           FS::MediaType mediatype) const {
+    if (GetTitleMediaType(title_id) != mediatype) {
+        return nullptr;
+    }
+    for (const auto& entry : cia_containers) {
+        if (entry.cia.GetTitleMetadata().GetTitleID() == title_id) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+bool BundleCIAHandler::HasTitle(u64 title_id, FS::MediaType mediatype, u64 content_index) const {
+    return GetTitleMetadata(title_id, mediatype, content_index) != nullptr;
+}
+
+bool BundleCIAHandler::IsExternal(u64 title_id, FS::MediaType mediatype) const {
+    const auto* entry = FindEntry(title_id, mediatype);
+    return entry && entry->external;
 }
 
 bool BundleCIAHandler::HasContent(u64 title_id, FS::MediaType mediatype, u64 content_index) {
-    if (deleted_contents.contains({title_id, mediatype, content_index})) {
+    const auto* entry = FindEntry(title_id, mediatype);
+    if (!entry || deleted_contents.contains({title_id, mediatype, content_index})) {
         return false;
     }
-    for (auto& c : cia_containers) {
-        if (c.GetTitleMetadata().GetTitleID() == title_id &&
-            Service::AM::GetTitleMediaType(title_id) == mediatype) {
-            return c.GetHeader()->IsContentPresent(content_index);
-        }
-    }
-    return false;
+    const auto pos = ContentPosition(entry->cia.GetTitleMetadata(), content_index);
+    return pos && entry->cia.GetContentSize(*pos) != 0;
 }
 
 bool BundleCIAHandler::DeleteContent(u64 title_id, FS::MediaType mediatype, u64 content_index) {
@@ -1634,24 +1663,17 @@ bool BundleCIAHandler::DeleteContent(u64 title_id, FS::MediaType mediatype, u64 
 }
 
 const FileSys::Ticket* BundleCIAHandler::GetTicket(u64 title_id) const {
-    for (const auto& c : cia_containers) {
-        if (c.GetTitleMetadata().GetTitleID() == title_id) {
-            return &c.GetTicket();
-        }
-    }
-    return nullptr;
+    const auto* entry = FindEntry(title_id, GetTitleMediaType(title_id));
+    return entry ? &entry->cia.GetTicket() : nullptr;
 }
 
 const FileSys::TitleMetadata* BundleCIAHandler::GetTitleMetadata(u64 title_id,
                                                                  FS::MediaType mediatype,
                                                                  u64 content_index) const {
-    for (const auto& c : cia_containers) {
-        if (c.GetTitleMetadata().GetTitleID() == title_id &&
-            Service::AM::GetTitleMediaType(title_id) == mediatype &&
-            (content_index == std::numeric_limits<u64>::max() ||
-             content_index < c.GetTitleMetadata().GetContentCount())) {
-            return &c.GetTitleMetadata();
-        }
+    const auto* entry = FindEntry(title_id, mediatype);
+    if (entry && (content_index == std::numeric_limits<u64>::max() ||
+                  ContentPosition(entry->cia.GetTitleMetadata(), content_index))) {
+        return &entry->cia.GetTitleMetadata();
     }
     return nullptr;
 }
@@ -1659,14 +1681,10 @@ const FileSys::TitleMetadata* BundleCIAHandler::GetTitleMetadata(u64 title_id,
 std::unique_ptr<FileUtil::IOFileBase> BundleCIAHandler::OpenContentFile(u64 title_id,
                                                                         FS::MediaType mediatype,
                                                                         u64 content_index) const {
-    if (deleted_contents.contains({title_id, mediatype, content_index})) {
-        return std::make_unique<FileUtil::NullIOFile>();
-    }
-    for (const auto& c : cia_containers) {
-        if (c.GetTitleMetadata().GetTitleID() == title_id &&
-            Service::AM::GetTitleMediaType(title_id) == mediatype &&
-            content_index < c.GetTitleMetadata().GetContentCount()) {
-            return c.GetContentFile(content_index);
+    const auto* entry = FindEntry(title_id, mediatype);
+    if (entry && !deleted_contents.contains({title_id, mediatype, content_index})) {
+        if (const auto pos = ContentPosition(entry->cia.GetTitleMetadata(), content_index)) {
+            return entry->cia.GetContentFile(*pos);
         }
     }
     return std::make_unique<FileUtil::NullIOFile>();
@@ -1938,7 +1956,7 @@ bool CIAFile::CheckStagedFiles(const FileSys::CIAContainer& expected,
                 std::move(file), "rb", HW::UniqueData::UniqueCryptoFileID::NCCH);
             if (!file || !file->IsOpen()) return false;
         }
-        if (Settings::values.compress_cia_installs) {
+        if (compress_staged) {
             if (!FileUtil::Z3DSReadIOFile::IsZ3DSIOFile(file.get())) return false;
             file = std::make_unique<FileUtil::Z3DSReadIOFile>(std::move(file));
         }
@@ -1946,7 +1964,7 @@ bool CIAFile::CheckStagedFiles(const FileSys::CIAContainer& expected,
 #if defined(ANDROID) && !defined(HAVE_LIBRETRO_VFS)
         // Only raw byte offsets are meaningful for kernel readahead. Leave
         // transformed streams alone. Hints never replace a read or digest check.
-        const int fd = (!Settings::values.compress_cia_installs &&
+        const int fd = (!compress_staged &&
                         (!decryption_authorized || plus_local)) ? file->GetFd() : -1;
         bool prefetch = fd >= 0 && size >= 4 * buffer.size() &&
                         ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL) == 0;
@@ -1972,24 +1990,120 @@ bool CIAFile::CheckStagedFiles(const FileSys::CIAContainer& expected,
     return true;
 }
 
-std::string InspectCIA(const std::string& path) {
-    std::unique_ptr<FileUtil::IOFileBase> file = std::make_unique<FileUtil::IOFile>(path, "rb");
+static bool ReadLocalCIA(std::unique_ptr<FileUtil::IOFileBase>& file, FileSys::CIAContainer& cia) {
     if (!file->IsOpen()) {
-        return {};
+        return false;
     }
     const bool compressed = FileUtil::Z3DSReadIOFile::GetUnderlyingFileMagic(file.get()).has_value();
     if (compressed) {
         if (!ValidCompressedInput(*file)) {
-            return {};
+            return false;
         }
         file = std::make_unique<FileUtil::Z3DSReadIOFile>(std::move(file));
     }
-    FileSys::CIAContainer cia;
     bool recovered_length = false;
-    if (!ReadInstallInfo(file.get(), cia, compressed, recovered_length)) {
+    return ReadInstallInfo(file.get(), cia, compressed, recovered_length);
+}
+
+bool BundleCIAHandler::RegisterExternal(const std::string& filename, u64 program_id) {
+    std::unique_ptr<FileUtil::IOFileBase> file = std::make_unique<FileUtil::IOFile>(filename, "rb");
+    FileSys::CIAContainer cia;
+    if (!ReadLocalCIA(file, cia)) {
+        return false;
+    }
+    const auto& tmd = cia.GetTitleMetadata();
+    const u64 tid = tmd.GetTitleID();
+    const auto category = tid >> 32;
+    if ((program_id >> 32) != 0x00040000 ||
+        (category != TID_HIGH_UPDATE && category != TID_HIGH_DLC) ||
+        static_cast<u32>(tid) != static_cast<u32>(program_id)) {
+        return false;
+    }
+
+    // Resolve one source for the whole title. Never mix installed metadata with
+    // a different version's contents or shadow an explicit ROM bundle.
+    auto existing = std::find_if(cia_containers.begin(), cia_containers.end(), [tid](const Entry& e) {
+        return e.cia.GetTitleMetadata().GetTitleID() == tid;
+    });
+    if (existing != cia_containers.end()) {
+        if (!existing->external ||
+            existing->cia.GetTitleMetadata().GetTitleVersion() >= tmd.GetTitleVersion()) {
+            return false;
+        }
+    } else if (FileUtil::Exists(GetTitleMetadataPath(GetTitleMediaType(tid), tid))) {
+        return false;
+    }
+
+    // Check the candidate before replacing a working version. Partial DLC can
+    // omit the first record, whereas an update must supply content zero.
+    cia.AttachFile(std::move(file));
+    std::size_t pos = 0;
+    if (category == TID_HIGH_UPDATE) {
+        if (tmd.GetContentIndex(0) != FileSys::TMDContentIndex::Main) {
+            return false;
+        }
+    } else {
+        while (pos < tmd.GetContentCount() && !cia.GetContentSize(pos)) {
+            ++pos;
+        }
+    }
+    if (pos == tmd.GetContentCount() || cia.GetContentSize(pos) < sizeof(NCCH_Header)) {
+        return false;
+    }
+    auto content = cia.GetContentFile(pos);
+    NCCH_Header header{};
+    if (!content->IsOpen() || content->ReadAtBytes(&header, sizeof(header), 0) != sizeof(header) ||
+        header.magic != FileUtil::MakeMagic('N', 'C', 'C', 'H') ||
+        (category == TID_HIGH_UPDATE && header.program_id != program_id && header.program_id != tid)) {
+        return false;
+    }
+    LOG_INFO(Service_AM, "Mounted external CIA {:016X} v{} ({} records)", tid,
+             tmd.GetTitleVersion(), tmd.GetContentCount());
+    if (existing == cia_containers.end()) {
+        cia_containers.push_back({std::move(cia), true});
+    } else {
+        existing->cia = std::move(cia);
+    }
+    return true;
+}
+
+std::string InspectCIA(const std::string& path) {
+    std::unique_ptr<FileUtil::IOFileBase> file = std::make_unique<FileUtil::IOFile>(path, "rb");
+    FileSys::CIAContainer cia;
+    if (!ReadLocalCIA(file, cia)) {
         return {};
     }
     return DescribeInstall(cia, file->GetSize());
+}
+
+std::unique_ptr<FileUtil::IOFileBase> OpenCIAProgram(FileUtil::IOFile&& source) {
+    std::unique_ptr<FileUtil::IOFileBase> file =
+        std::make_unique<FileUtil::IOFile>(std::move(source));
+    FileSys::CIAContainer cia;
+    if (!ReadLocalCIA(file, cia)) {
+        return {};
+    }
+    const auto& tmd = cia.GetTitleMetadata();
+    const u64 title = tmd.GetTitleID();
+    const u64 size = cia.GetContentSize(0);
+    if ((title >> 32) != 0x00040000 || tmd.GetContentIndex(0) != FileSys::TMDContentIndex::Main ||
+        size < sizeof(NCCH_Header)) {
+        return {};
+    }
+
+    // Bind this particular package to the loader. A second file with the same title ID
+    // must never redirect reads, and neighbouring manual/DLP data is outside the view.
+    auto program = FileSys::OpenCIAContent(std::move(file), cia, 0);
+    NCCH_Header header{};
+    if (!program || program->ReadAtBytes(&header, sizeof(header), 0) != sizeof(header) ||
+        header.magic != FileUtil::MakeMagic('N', 'C', 'C', 'H') || header.program_id != title ||
+        !header.is_executable || header.content_unit_size != 0 ||
+        !header.exefs_offset || !header.exefs_size ||
+        static_cast<u64>(header.exefs_offset) + header.exefs_size > header.content_size ||
+        static_cast<u64>(header.content_size) * header.GetContentUnitSize() > size) {
+        return {};
+    }
+    return program;
 }
 
 // Android local imports have already passed ReadInstallInfo's bounds checks.
@@ -2044,12 +2158,40 @@ static InstallStatus CheckLocalEncryption(FileUtil::IOFileBase& file,
     return InstallStatus::Success;
 }
 
+// RF standard imports must reject encrypted content before opening a destination.
+// Skip missing DLC entries, which do not advance the offset in the archive.
+static InstallStatus CheckStandardImport(FileUtil::IOFileBase& file,
+                                         const FileSys::CIAContainer& cia) {
+    const auto& tmd = cia.GetTitleMetadata();
+    if (tmd.HasEncryptedContent(cia.GetHeader())) {
+        return InstallStatus::ErrorEncrypted;
+    }
+    u64 offset = cia.GetContentOffset();
+    const auto total = file.GetSize();
+    for (std::size_t i = 0; i < tmd.GetContentCount(); ++i) {
+        const auto size = cia.GetContentSize(i);
+        if (!size) continue;
+        NCCH_Header header{};
+        if (size < sizeof(header) || offset > total || size > total - offset ||
+            file.ReadAtBytes(&header, sizeof(header), offset) != sizeof(header) ||
+            header.magic != FileUtil::MakeMagic('N', 'C', 'C', 'H')) {
+            return InstallStatus::ErrorInvalid;
+        }
+        if (!header.no_crypto) {
+            return InstallStatus::ErrorEncrypted;
+        }
+        offset += size;
+    }
+    return InstallStatus::Success;
+}
+
 InstallStatus InstallCIA(const std::string& path,
                          std::function<ProgressCallback>&& update_callback,
                          const InstallControl* control) {
     LOG_INFO(Service_AM, "Installing {}...", path);
 
-    if (!FileUtil::Exists(path)) {
+    // A staged import may carry a live Android descriptor, which has no filesystem path.
+    if (!control && !FileUtil::Exists(path)) {
         LOG_ERROR(Service_AM, "File {} does not exist!", path);
         return InstallStatus::ErrorFileNotFound;
     }
@@ -2079,7 +2221,10 @@ InstallStatus InstallCIA(const std::string& path,
             const auto title_id = container.GetTitleMetadata().GetTitleID();
             const bool local_game = control && IsLocalGameImport(title_id);
             bool encrypted = container.GetTitleMetadata().HasEncryptedContent(container.GetHeader());
-            if (local_game) {
+            if (!control) {
+                const auto status = CheckStandardImport(*in_file, container);
+                if (status != InstallStatus::Success) return status;
+            } else if (local_game) {
                 if (!control->progress(0, in_file->GetSize())) return InstallStatus::ErrorAborted;
                 const auto status = CheckLocalEncryption(*in_file, container, *control, encrypted);
                 if (status != InstallStatus::Success) return status;
@@ -2110,12 +2255,12 @@ InstallStatus InstallCIA(const std::string& path,
                     control->error("journal");
                     return InstallStatus::ErrorAborted;
                 }
-                installFile.StageInstall(batch, local_game, replacing, recovered_length);
+                installFile.StageInstall(batch, local_game, replacing, recovered_length, control->compress);
                 if (recovered_length) {
                     LOG_INFO(Service_AM, "Verifying rebuilt CIA with stale content length");
                 }
-                LOG_INFO(Service_AM, "[Installer2.2] title={:016X} plus={} replacing={}",
-                         title_id, local_game, replacing);
+                LOG_INFO(Service_AM, "[Installer2.2] title={:016X} plus={} replacing={} compress={}",
+                         title_id, local_game, replacing, control->compress);
             }
             if (encrypted) {
                 if (!local_game) EnsureDefaultCertificates();
@@ -2291,7 +2436,11 @@ InstallStatus InstallCIA(const std::string& path,
     };
 
     if (control) {
-        return install_single_cia(std::make_unique<FileUtil::IOFile>(path, "rb"), path);
+        auto source = std::make_unique<FileUtil::IOFile>(path, "rb");
+        if (!source->IsOpen()) {
+            return InstallStatus::ErrorFailedToOpenFile;
+        }
+        return install_single_cia(std::move(source), path);
     }
     // Check bcia first
     if (auto tar = FileUtil::TarArchive::OpenTarArchive(path)) {
@@ -2356,28 +2505,7 @@ InstallStatus CheckCIAToInstall(const std::string& path, bool& is_compressed, bo
 
     FileSys::CIAContainer container;
     if (container.Load(in_file.get()) == Loader::ResultStatus::Success) {
-        in_file->Seek(0, SEEK_SET);
-        const FileSys::TitleMetadata& tmd = container.GetTitleMetadata();
-
-        if (tmd.HasEncryptedContent(container.GetHeader())) {
-            return InstallStatus::Success;
-        }
-
-        for (size_t i = 0; i < tmd.GetContentCount(); i++) {
-            if (!container.GetContentSize(i)) continue;
-            u64 offset = container.GetContentOffset(i);
-            NCCH_Header ncch;
-            const auto read = in_file->ReadAtBytes(&ncch, sizeof(ncch), offset);
-            if (read != sizeof(ncch)) {
-                return InstallStatus::ErrorInvalid;
-            }
-            if (ncch.magic != FileUtil::MakeMagic('N', 'C', 'C', 'H')) {
-                return InstallStatus::ErrorInvalid;
-            }
-
-        }
-
-        return InstallStatus::Success;
+        return CheckStandardImport(*in_file, container);
     }
 
     return InstallStatus::ErrorInvalid;
@@ -2524,34 +2652,32 @@ std::string GetTitleMetadataPath(Service::FS::MediaType media_type, u64 tid, boo
 
 bool TitleContentExists(Service::FS::MediaType media_type, u64 tid, std::size_t index,
                         bool update) {
+    // External titles have already been checked against installed titles at boot.
+    // Avoid rescanning the SDMC directory for every item in a DLC list.
+    auto am = GetModule(Core::Global<Core::System>());
+    if (am && !update && am->GetBundleCIAHandler()->IsExternal(tid, media_type)) {
+        return am->GetBundleCIAHandler()->HasContent(tid, media_type, index);
+    }
     if (FileUtil::Exists(GetTitleContentPath(media_type, tid, index, update))) {
         return true;
     }
 
-    auto am = GetModule(Core::Global<Core::System>());
-    if (am && !update) {
-        auto& bundle_handler = am->GetBundleCIAHandler();
-        if (bundle_handler->HasTitle(tid, media_type)) {
-            return bundle_handler->HasContent(tid, media_type, index);
-        }
-    }
-
-    return false;
+    return am && !update && am->GetBundleCIAHandler()->HasContent(tid, media_type, index);
 }
 
 std::unique_ptr<FileUtil::IOFileBase> GetTitleContent(Service::FS::MediaType media_type, u64 tid,
                                                       std::size_t index, bool update) {
+    auto am = GetModule(Core::Global<Core::System>());
+    if (am && !update && am->GetBundleCIAHandler()->IsExternal(tid, media_type)) {
+        return am->GetBundleCIAHandler()->OpenContentFile(tid, media_type, index);
+    }
     std::string path = GetTitleContentPath(media_type, tid, index, update);
     if (FileUtil::Exists(path)) {
         return std::make_unique<FileUtil::IOFile>(path, "rb");
     }
 
-    auto am = GetModule(Core::Global<Core::System>());
     if (am && !update) {
-        auto& bundle_handler = am->GetBundleCIAHandler();
-        if (bundle_handler->HasTitle(tid, media_type, index)) {
-            return bundle_handler->OpenContentFile(tid, media_type, index);
-        }
+        return am->GetBundleCIAHandler()->OpenContentFile(tid, media_type, index);
     }
 
     return std::make_unique<FileUtil::NullIOFile>();
@@ -2997,8 +3123,9 @@ void Module::Interface::FindDLCContentInfos(Kernel::HLERequestContext& ctx) {
                 if (tmd.LoadResult() == Loader::ResultStatus::Success) {
                     // Get info for each content index requested
                     for (std::size_t i = 0; i < async_data->content_requested.size(); i++) {
-                        u16_le index = async_data->content_requested[i];
-                        if (index >= tmd.GetContentCount()) {
+                        const u16 index = async_data->content_requested[i];
+                        const auto pos = ContentPosition(tmd, index);
+                        if (!pos) {
                             LOG_ERROR(
                                 Service_AM,
                                 "Attempted to get info for non-existent content index {:04x}.",
@@ -3010,9 +3137,9 @@ void Module::Interface::FindDLCContentInfos(Kernel::HLERequestContext& ctx) {
 
                         ContentInfo content_info = {};
                         content_info.index = index;
-                        content_info.type = tmd.GetContentTypeByIndex(index);
-                        content_info.content_id = tmd.GetContentIDByIndex(index);
-                        content_info.size = tmd.GetContentSizeByIndex(index);
+                        content_info.type = tmd.GetContentTypeByIndex(*pos);
+                        content_info.content_id = tmd.GetContentIDByIndex(*pos);
+                        content_info.size = tmd.GetContentSizeByIndex(*pos);
                         content_info.ownership =
                             (!has_ticket || ticket.HasRights(index)) ? OWNERSHIP_OWNED : 0;
 
@@ -3167,17 +3294,16 @@ void Module::Interface::ListDLCContentInfos(Kernel::HLERequestContext& ctx) {
                                              static_cast<u32>(tmd.GetContentCount()));
                     for (u32 i = async_data->start_index; i < end_index; i++) {
                         ContentInfo content_info = {};
-                        content_info.index = static_cast<u16>(i);
+                        const u16 index = tmd.GetContentIndex(i);
+                        content_info.index = index;
                         content_info.type = tmd.GetContentTypeByIndex(i);
                         content_info.content_id = tmd.GetContentIDByIndex(i);
                         content_info.size = tmd.GetContentSizeByIndex(i);
                         content_info.ownership =
-                            (!has_ticket || ticket.HasRights(static_cast<u16>(i))) ? OWNERSHIP_OWNED
-                                                                                   : 0;
+                            (!has_ticket || ticket.HasRights(index)) ? OWNERSHIP_OWNED : 0;
 
-                        if (TitleContentExists(async_data->media_type, async_data->title_id, i)) {
-                            const bool pending =
-                                async_data->pending_indices.contains(static_cast<u16>(i));
+                        if (TitleContentExists(async_data->media_type, async_data->title_id, index)) {
+                            const bool pending = async_data->pending_indices.contains(index);
                             if (!pending) {
                                 content_info.ownership |= OWNERSHIP_DOWNLOADED;
                             }
@@ -3261,13 +3387,15 @@ void Module::Interface::DeleteContents(Kernel::HLERequestContext& ctx) {
 
     std::scoped_lock lock(am->am_lists_mutex);
     auto& bundle_handler = am->GetBundleCIAHandler();
+    const bool external = bundle_handler->IsExternal(title_id, media_type);
     const bool in_bundle = bundle_handler->HasTitle(title_id, media_type);
     const std::size_t tmd_content_count = tmd.GetContentCount();
 
     Result result = ResultSuccess;
     for (const u16_le raw_index : content_indices) {
         const u16 index = raw_index;
-        if (index >= tmd_content_count) {
+        const auto pos = ContentPosition(tmd, index);
+        if (!pos) {
             LOG_WARNING(Service_AM,
                         "Requested deletion of out-of-range content index {:04x} for title "
                         "0x{:016x} (count={})",
@@ -3275,9 +3403,9 @@ void Module::Interface::DeleteContents(Kernel::HLERequestContext& ctx) {
             continue;
         }
 
-        const u32 content_id = tmd.GetContentIDByIndex(index);
+        const u32 content_id = tmd.GetContentIDByIndex(*pos);
         const std::string path = fmt::format("{}{:08x}.app", content_dir, content_id);
-        if (FileUtil::Exists(path)) {
+        if (!external && FileUtil::Exists(path)) {
             if (!FileUtil::Delete(path)) {
                 LOG_ERROR(Service_AM, "Failed to delete DLC content file {}", path);
                 result = Result(ErrorDescription::NotFound, ErrorModule::AM,
@@ -6062,7 +6190,8 @@ void Module::Interface::Sign(Kernel::HLERequestContext& ctx) {
 
 template <class Archive>
 void Module::serialize(Archive& ar, const unsigned int) {
-    std::scoped_lock lock(am_lists_mutex);
+    // None of the serialized fields below touch am_title_list or am_ticket_list, so do not
+    // lock am_lists_mutex here (background title scans after LoadState would stall the emu thread).
     DEBUG_SERIALIZATION_POINT;
     ar & cia_installing;
     ar & force_old_device_id;
@@ -6620,8 +6749,19 @@ Module::Module(Core::System& _system) : system(_system) {
     system_updater_mutex = system.Kernel().CreateMutex(false, "AM::SystemUpdaterMutex");
 }
 
+Module::Module(Core::System& _system, Service::DeserializeTag) : system(_system) {}
+
 Module::~Module() {
     stop_scan_flag = true;
+}
+
+void Module::CopyTitleCachesFrom(Module& other) {
+    std::scoped_lock lock{am_lists_mutex, other.am_lists_mutex};
+    am_title_list = other.am_title_list;
+    am_ticket_list = other.am_ticket_list;
+    if (other.bundle_cia_handler) {
+        bundle_cia_handler = std::move(other.bundle_cia_handler);
+    }
 }
 
 std::shared_ptr<Module> GetModule(Core::System& system) {

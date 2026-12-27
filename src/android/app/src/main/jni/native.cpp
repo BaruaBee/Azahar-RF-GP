@@ -29,6 +29,7 @@
 #include "common/x64/cpu_detect.h"
 #endif
 
+#include "common/app_storage.h"
 #include "common/common_paths.h"
 #include "common/diagnostics.h"
 #include "common/dynamic_library.h"
@@ -50,6 +51,7 @@
 #include "launch_control.h"
 #include "launch_surfaces.h"
 #include "core/file_sys/bundled_mods.h"
+#include "core/heuristics/run_ahead_policy.h"
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/camera/factory.h"
 #include "core/frontend/gp_bezel.h"
@@ -92,6 +94,12 @@
 #include "video_core/gpu.h"
 #include "video_core/renderer_vulkan/ui_hd.h"
 #include "video_core/post_processing.h"
+
+#ifdef ENABLE_VULKAN
+namespace Vulkan {
+void SetDisplayRefreshRates(f32 active_hz, f32 max_supported_hz, bool is_secondary = false);
+}
+#endif
 #include "video_core/renderer_base.h"
 
 namespace {
@@ -117,7 +125,22 @@ std::unique_ptr<EmuWindow_Android> window;
 std::unique_ptr<EmuWindow_Android> secondary_window;
 
 std::unique_ptr<PlayTime::PlayTimeManager> play_time_manager;
-jlong ptm_current_title_id = std::numeric_limits<jlong>::max(); // Arbitrary default value
+std::mutex play_time_mutex;
+
+// The emulation worker serializes titles. Joining the timer can flush the database,
+// so keep that work out of Activity callbacks, including surface replacement.
+static void SetPlayTimeRunning(u64 title, bool running) {
+    std::scoped_lock lock{play_time_mutex};
+    if (!play_time_manager || !title) {
+        return;
+    }
+    if (running) {
+        play_time_manager->SetProgramId(title);
+        play_time_manager->Start();
+    } else {
+        play_time_manager->Stop();
+    }
+}
 
 LaunchControl launches;
 auto& stop_run = launches.stopped;
@@ -183,6 +206,12 @@ struct UpscalingPreview {
     }
 };
 std::optional<UpscalingPreview> queued_preview;
+struct LatencyPreview {
+    u64 title;
+    Settings::LatencyMode mode;
+    int frames;
+};
+std::optional<LatencyPreview> queued_latency;
 u64 queued_title{};
 std::optional<bool> pending_portrait;
 
@@ -204,6 +233,7 @@ static jobject ToJavaCoreError(Core::System::ResultStatus result) {
         {Core::System::ResultStatus::ErrorCoreExceptionRaised, "ErrorCoreExceptionRaised"},
         {Core::System::ResultStatus::ErrorSavestateBuildMismatch, "ErrorSavestateBuildMismatch"},
         {Core::System::ResultStatus::ErrorShaderCacheCrash, "ErrorShaderCacheCrash"},
+        {Core::System::ResultStatus::ErrorSavestateUnrecoverable, "ErrorSavestateUnrecoverable"},
         {Core::System::ResultStatus::ErrorUnknown, "ErrorUnknown"},
     };
 
@@ -230,10 +260,12 @@ static void LoadDiskCacheProgress(LaunchControl::Ticket ticket, VideoCore::LoadC
         return;
     }
     JNIEnv* env = IDCache::GetEnvForThread();
+    jstring j_object = env->NewStringUTF(object.c_str());
     env->CallStaticVoidMethod(IDCache::GetDiskCacheProgressClass(),
                               IDCache::GetDiskCacheLoadProgress(), static_cast<jlong>(ticket),
                               IDCache::GetJavaLoadCallbackStage(stage), static_cast<jint>(progress),
-                              static_cast<jint>(max), env->NewStringUTF(object.c_str()));
+                              static_cast<jint>(max), j_object);
+    env->DeleteLocalRef(j_object);
 }
 
 static Camera::NDK::Factory* g_ndk_factory{};
@@ -516,6 +548,7 @@ void AndroidSession::ReloadSettings() {
     }
     std::scoped_lock queue{config_queue_mutex};
     queued_preview.reset();
+    queued_latency.reset();
     queued_title = title;
     queued_config = std::move(parsed);
     RequestSettingsUpdate();
@@ -524,6 +557,7 @@ void AndroidSession::ReloadSettings() {
 static void ApplyQueuedSettings(Core::System& system) {
     std::unique_ptr<Config> parsed;
     std::optional<UpscalingPreview> preview;
+    std::optional<LatencyPreview> latency;
     bool refresh_services;
     {
         std::scoped_lock queue{config_queue_mutex};
@@ -532,13 +566,16 @@ static void ApplyQueuedSettings(Core::System& system) {
         parsed = std::move(queued_config);
         if (parsed && queued_title != title)
             parsed.reset();
+        latency = std::exchange(queued_latency, std::nullopt);
+        if (latency && latency->title != title)
+            latency.reset();
         preview = std::exchange(queued_preview, std::nullopt);
         if (preview && preview->title != title)
             preview.reset();
     }
     if (!system.IsPoweredOn())
         return;
-    if (parsed || preview)
+    if (parsed || preview || latency)
         system.GPU().WaitIdle();
     if (parsed) {
         {
@@ -550,16 +587,24 @@ static void ApplyQueuedSettings(Core::System& system) {
         if (multiplayer)
             multiplayer->UpdateCredentials();
     }
+    if (latency) {
+        std::scoped_lock lock{AndroidSession::config_mutex};
+        Settings::values.latency_mode = latency->mode;
+        Settings::values.run_ahead_frames = latency->frames;
+    }
     // A slider change newer than a paused layout reload wins. A preview
     // alone must not reinitialize input and audio on every slider event.
-    if (preview)
+    if (preview) {
         preview->Apply();
+        system.GPU().Renderer().NotifyScreenChanged();
+    }
     if (refresh_services)
         system.ApplySettings();
 }
 
 static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchControl::Ticket ticket,
-                                           int startup_slot, jint& diagnostic) {
+                                           int startup_slot, jint& diagnostic,
+                                           std::vector<std::string> external_content) {
     Common::Checked::SetRole(Common::Checked::Role::Emulation);
     // Citra core only supports a single running instance
     std::scoped_lock lock(running_mutex);
@@ -597,6 +642,9 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
         if (pending_title && (status != Loader::ResultStatus::Success ||
                               !Service::AM::InstallTransaction::UnrelatedGame(pending_title, program_id)))
             return Core::System::ResultStatus::ErrorLoader;
+        if (status == Loader::ResultStatus::Success && !external_content.empty()) {
+            app_loader->SetExternalContent(std::move(external_content));
+        }
     } else if (pending_title) {
         return Core::System::ResultStatus::ErrorLoader;
     }
@@ -606,6 +654,7 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
         std::scoped_lock queue{config_queue_mutex};
         queued_config.reset();
         queued_preview.reset();
+        queued_latency.reset();
         apply_services = false;
         settings_requested = false;
     }
@@ -758,7 +807,7 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
     if (!launches.Activate(ticket)) {
         return Core::System::ResultStatus::Success;
     }
-    pause_emulation = false;
+    // prepareLaunch reset the flag. Keep any pause requested while loading.
 
     LoadDiskCacheProgress(ticket, VideoCore::LoadCallbackStage::Prepare, 0, 0, "");
 
@@ -791,6 +840,8 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
     }
 
     system.RegisterCoreLoopThreadId();
+    SetPlayTimeRunning(program_id, true);
+    SCOPE_EXIT({ SetPlayTimeRunning(program_id, false); });
 
     // Accepted saves may race Pause or Stop. Finish the existing request on the
     // emulation thread before sleeping or tearing down its guest.
@@ -848,16 +899,22 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
                 }
             }
         } else {
-            // Ensure no audio bleeds out while game is paused
-            const float volume = Settings::values.volume.GetValue();
-            SCOPE_EXIT({ Settings::values.volume = volume; });
-            Settings::values.volume = 0;
-
+            system.DSP().SetOutputPaused(true);
+            if (auto handler = InputManager::NDKMotionHandler()) {
+                handler->DisableSensors();
+            }
+            SetPlayTimeRunning(program_id, false);
             std::unique_lock pause_lock{paused_mutex};
             running_cv.wait(pause_lock, [] { return !pause_emulation || stop_run; });
             pause_lock.unlock();
             if (!stop_run) {
                 window->PollEvents();
+                if (auto handler = InputManager::NDKMotionHandler()) {
+                    handler->EnableSensors();
+                }
+                SetPlayTimeRunning(program_id, true);
+                system.StartPerfInterval();
+                system.DSP().SetOutputPaused(false);
             }
         }
     }
@@ -1076,6 +1133,11 @@ void Java_org_citra_citra_1emu_NativeLibrary_swapScreens([[maybe_unused]] JNIEnv
     Camera::NDK::g_rotation = rotation;
 }
 
+jint Java_org_citra_citra_1emu_NativeLibrary_getScreenFilterStatus(JNIEnv*, jobject) {
+    return static_cast<jint>(
+        VideoCore::RendererBase::screen_filter_status.load(std::memory_order_relaxed));
+}
+
 void Java_org_citra_citra_1emu_NativeLibrary_setScreenUpscaling([[maybe_unused]] JNIEnv* env,
                                                                 [[maybe_unused]] jobject obj,
                                                                 jint upscaling, jint sharpness,
@@ -1094,6 +1156,27 @@ void Java_org_citra_citra_1emu_NativeLibrary_setScreenUpscaling([[maybe_unused]]
              "Screen upscaling set to {} at {}%{}, output resolution to {}%, supersampling {}",
              upscaling, sharpness, bottom != JNI_FALSE ? ", the bottom screen too" : "", output,
              supersampling != JNI_FALSE ? "on" : "off");
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_setLatencySettings([[maybe_unused]] JNIEnv* env,
+                                                                [[maybe_unused]] jobject obj,
+                                                                jint latency_mode,
+                                                                jint run_ahead_frames) {
+    const jint clamped_latency = std::clamp(
+        latency_mode, static_cast<jint>(Settings::LatencyMode::Standard),
+        static_cast<jint>(Settings::LatencyMode::DirectFrontBuffer));
+    const int clamped_run_ahead = std::clamp(
+        static_cast<int>(run_ahead_frames), 0,
+        static_cast<int>(Core::RunAheadPolicy::Thresholds::MAX_RUN_AHEAD_FRAMES));
+    {
+        std::scoped_lock queue{config_queue_mutex};
+        queued_latency = LatencyPreview{Core::running_title_id.load(),
+                                        static_cast<Settings::LatencyMode>(clamped_latency),
+                                        clamped_run_ahead};
+        settings_requested.store(true, std::memory_order_release);
+    }
+    LOG_INFO(Frontend, "Latency mode set to {}, run-ahead frames set to {}", clamped_latency,
+             clamped_run_ahead);
 }
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_areKeysAvailable([[maybe_unused]] JNIEnv* env,
@@ -1202,31 +1285,12 @@ jstring Java_org_citra_citra_1emu_NativeLibrary_getRecommendedExtension(
     JNIEnv* env, jobject obj, jstring j_input_path, jboolean j_should_compress) {
     const std::string input_path = GetJString(env, j_input_path);
 
-    std::string compressed_ext;
-    std::string uncompressed_ext;
-
-    auto loader = Loader::GetLoader(input_path);
-    if (loader) {
-        auto loader_info = loader->GetLoaderFileInfo();
-        if (loader_info.is_valid && loader_info.is_compress_supported) {
-            compressed_ext = loader_info.recommended_compressed_extension;
-            uncompressed_ext = loader_info.recommended_plain_extension;
-        }
-    } else {
-        bool is_compressed = false;
-        bool is_bundled = false;
-        if (Service::AM::CheckCIAToInstall(input_path, is_compressed, is_bundled) ==
-            Service::AM::InstallStatus::Success) {
-            compressed_ext = "zcia";
-            uncompressed_ext = "cia";
-        }
-    }
-
-    if (compressed_ext.empty()) {
+    const auto info = Loader::GetLoaderFileInfo(input_path);
+    if (!info.is_valid || !info.is_compress_supported) {
         return env->NewStringUTF("");
     }
-
-    return env->NewStringUTF(j_should_compress ? compressed_ext.c_str() : uncompressed_ext.c_str());
+    return env->NewStringUTF(j_should_compress ? info.recommended_compressed_extension.c_str()
+                                               : info.recommended_plain_extension.c_str());
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_setUserDirectory(JNIEnv* env,
@@ -1249,6 +1313,10 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getInstalledGamePathsImpl(
             return true;
         std::string path = directory + virtual_name;
         if (FileUtil::IsDirectory(path)) {
+            // Save data directories under title/<high>/<low>/data never contain installed titles.
+            if (virtual_name == "data") {
+                return true;
+            }
             path += '/';
             FileUtil::ForeachDirectoryEntry(nullptr, path, ScanDir);
         } else {
@@ -1371,10 +1439,6 @@ void Java_org_citra_citra_1emu_NativeLibrary_unPauseEmulation([[maybe_unused]] J
     }
     Common::Hitches::NotePaused(false);
     running_cv.notify_all();
-    auto handler = InputManager::NDKMotionHandler();
-    if (handler) {
-        handler->EnableSensors();
-    }
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_pauseEmulation([[maybe_unused]] JNIEnv* env,
@@ -1384,10 +1448,6 @@ void Java_org_citra_citra_1emu_NativeLibrary_pauseEmulation([[maybe_unused]] JNI
         pause_emulation = true;
     }
     Common::Hitches::NotePaused(true);
-    auto handler = InputManager::NDKMotionHandler();
-    if (handler) {
-        handler->DisableSensors();
-    }
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_stopEmulation(JNIEnv*, jobject, jlong launch) {
@@ -1528,9 +1588,10 @@ void Java_org_citra_citra_1emu_NativeLibrary_createConfigFile([[maybe_unused]] J
     Config{};
 }
 
-void Java_org_citra_citra_1emu_NativeLibrary_createLogFile([[maybe_unused]] JNIEnv* env,
-                                                           [[maybe_unused]] jobject obj) {
-    Common::Log::Initialize();
+void Java_org_citra_citra_1emu_NativeLibrary_initUserStorage(JNIEnv* env, jobject, jstring filename,
+                                                             jstring profile) {
+    AppStorage::profile = GetJString(env, profile);
+    Common::Log::Initialize(GetJString(env, filename));
     Common::Log::Start();
     LOG_INFO(Frontend, "Logging backend initialised");
 }
@@ -1551,19 +1612,24 @@ void Java_org_citra_citra_1emu_NativeLibrary_reloadSettings([[maybe_unused]] JNI
 jdoubleArray Java_org_citra_citra_1emu_NativeLibrary_getPerfStats(JNIEnv* env,
                                                                   [[maybe_unused]] jobject obj) {
     auto& core = Core::System::GetInstance();
-    jdoubleArray j_stats = env->NewDoubleArray(9);
+    jdoubleArray j_stats = env->NewDoubleArray(10);
 
     if (core.IsPoweredOn()) {
         auto results = core.GetAndResetPerfStats();
 
         // Converting the structure into an array makes it easier to pass it to the frontend
-        double stats[9] = {results.system_fps,      results.game_fps,
-                           results.emulation_speed, results.time_vblank_interval,
-                           results.time_hle_svc,    results.time_hle_ipc,
-                           results.time_gpu,        results.time_swap,
-                           results.time_remaining};
+        double stats[10] = {results.system_fps,
+                            results.game_fps,
+                            results.emulation_speed,
+                            results.time_vblank_interval,
+                            results.time_hle_svc,
+                            results.time_hle_ipc,
+                            results.time_gpu,
+                            results.time_swap,
+                            results.time_remaining,
+                            static_cast<double>(results.run_ahead_depth)};
 
-        env->SetDoubleArrayRegion(j_stats, 0, 9, stats);
+        env->SetDoubleArrayRegion(j_stats, 0, 10, stats);
     }
 
     return j_stats;
@@ -1599,7 +1665,7 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_isShaderPresetSupported(
 }
 
 jint Java_org_citra_citra_1emu_NativeLibrary_run(JNIEnv* env, jobject, jstring j_path, jlong launch,
-                                                 jint startup_slot) {
+                                                 jint startup_slot, jobjectArray j_content) {
     const auto ticket = static_cast<LaunchControl::Ticket>(launch);
     // A launch request interrupts staging at the next checkpoint. A publication
     // already in progress finishes or rolls back before the loader opens a title.
@@ -1620,7 +1686,14 @@ jint Java_org_citra_citra_1emu_NativeLibrary_run(JNIEnv* env, jobject, jstring j
         }
         if (!cia_recovery_needed || pending_title != 0) {
             try {
-                result = RunCitra(path, ticket, startup_slot, diagnostic);
+                std::vector<std::string> paths;
+                const jsize count = env->GetArrayLength(j_content);
+                for (jsize i = 0; i < count; ++i) {
+                    const auto path_item = static_cast<jstring>(env->GetObjectArrayElement(j_content, i));
+                    paths.push_back(GetJString(env, path_item));
+                    env->DeleteLocalRef(path_item);
+                }
+                result = RunCitra(path, ticket, startup_slot, diagnostic, std::move(paths));
             } catch (const LaunchCancelled&) {
                 result = Core::System::ResultStatus::Success;
             }
@@ -1628,8 +1701,9 @@ jint Java_org_citra_citra_1emu_NativeLibrary_run(JNIEnv* env, jobject, jstring j
     });
     const auto fault = GpuFault::reason.load();
     title_lock.unlock();
+    // Drain the game session on the emulation thread, including normal exits.
+    Common::Log::Flush();
     if (fault != GpuFault::Reason::None || diagnostic) {
-        Common::Log::Flush();
         return fault != GpuFault::Reason::None ? static_cast<jint>(fault) : diagnostic;
     }
 #ifdef CITRA_ENABLE_TRACE_MARKERS
@@ -1796,6 +1870,8 @@ JNIEXPORT jstring JNICALL Java_org_citra_citra_1emu_utils_CiaInstallWorker_insta
     };
     const InstallControl control{
         .expected = GetJString(env, expected),
+        // The worker can start before any game or settings screen publishes global settings.
+        .compress = Config{}.CompressCiaInstalls(),
         .progress = report,
         .journal = cia_journal,
         .token = GetJString(env, token),
@@ -1820,7 +1896,7 @@ JNIEXPORT jstring JNICALL Java_org_citra_citra_1emu_utils_CiaInstallWorker_insta
     }
 }
 
-static jobjectArray BuildSavestateInfoArray(JNIEnv* env,
+static jobjectArray BuildSavestateInfoArray(JNIEnv* env, u64 movie_id,
                                             const std::vector<Core::SaveStateInfo>& savestates) {
     const jclass date_class = env->FindClass("java/util/Date");
     const auto date_constructor = env->GetMethodID(date_class, "<init>", "(J)V");
@@ -1828,22 +1904,33 @@ static jobjectArray BuildSavestateInfoArray(JNIEnv* env,
     const jclass savestate_info_class = IDCache::GetSavestateInfoClass();
     const auto slot_field = env->GetFieldID(savestate_info_class, "slot", "I");
     const auto date_field = env->GetFieldID(savestate_info_class, "time", "Ljava/util/Date;");
+    const auto movie_field = env->GetFieldID(savestate_info_class, "movieId", "J");
     const auto token_field = env->GetFieldID(savestate_info_class, "token", "J");
     const auto unavailable_field = env->GetFieldID(savestate_info_class, "unavailable", "Z");
     const auto mismatch_field = env->GetFieldID(savestate_info_class, "buildMismatch", "Z");
+    const auto revision_field = env->GetFieldID(savestate_info_class, "revisionMismatch", "Z");
+    const auto risk_flags_field = env->GetFieldID(savestate_info_class, "riskFlags", "I");
+    const auto warning_summary_field =
+        env->GetFieldID(savestate_info_class, "warningSummary", "Ljava/lang/String;");
 
     const jobjectArray array =
         env->NewObjectArray(static_cast<jsize>(savestates.size()), savestate_info_class, nullptr);
     for (std::size_t i = 0; i < savestates.size(); ++i) {
         const jobject object = env->AllocObject(savestate_info_class);
         env->SetIntField(object, slot_field, static_cast<jint>(savestates[i].slot));
+        env->SetLongField(object, movie_field, static_cast<jlong>(movie_id));
         env->SetLongField(object, token_field, static_cast<jlong>(savestates[i].token));
         env->SetBooleanField(object, unavailable_field, savestates[i].unavailable);
+        env->SetBooleanField(object, revision_field,
+                             savestates[i].status == Core::SaveStateInfo::ValidationStatus::RevisionMismatch);
         env->SetBooleanField(object, mismatch_field,
                              savestates[i].status == Core::SaveStateInfo::ValidationStatus::BuildMismatch);
         env->SetObjectField(object, date_field,
                             env->NewObject(date_class, date_constructor,
                                            static_cast<jlong>(savestates[i].time * 1000)));
+        env->SetIntField(object, risk_flags_field, static_cast<jint>(savestates[i].risk_flags));
+        env->SetObjectField(object, warning_summary_field,
+                            ToJString(env, savestates[i].warning_summary));
 
         env->SetObjectArrayElement(array, i, object);
     }
@@ -1862,9 +1949,9 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfo(
         return nullptr;
     }
 
-    const auto savestates = Core::ListSaveStates(title_id, system.Movie().GetCurrentMovieID(), true,
-                                                 quick_only);
-    return BuildSavestateInfoArray(env, savestates);
+    const auto movie_id = system.Movie().GetCurrentMovieID();
+    const auto savestates = Core::ListSaveStates(title_id, movie_id, true, quick_only);
+    return BuildSavestateInfoArray(env, movie_id, savestates);
 }
 
 jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfoForTitle(
@@ -1873,7 +1960,25 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfoForTitle(
         return nullptr;
     }
     const auto savestates = Core::ListSaveStates(static_cast<u64>(title_id), 0, true);
-    return BuildSavestateInfoArray(env, savestates);
+    return BuildSavestateInfoArray(env, 0, savestates);
+}
+
+jboolean Java_org_citra_citra_1emu_NativeLibrary_deleteSaveState(
+    JNIEnv*, jobject, jlong title_id, jlong movie_id, jint request, jlong expected, jlong generation) {
+    auto& system = Core::System::GetInstance();
+    if (generation == 0) {
+        // The library lists only non-movie states, outside a running game.
+        if (movie_id != 0 || Core::running_title_id.load() != 0) {
+            return false;
+        }
+    } else if (!state_requests_ready || stop_run ||
+               Core::running_title_id.load() != static_cast<u64>(title_id) ||
+               system.StateGeneration() != static_cast<u64>(generation) ||
+               system.Movie().GetCurrentMovieID() != static_cast<u64>(movie_id) ||
+               system.HasPendingSave()) {
+        return false;
+    }
+    return Core::DeleteSaveState(title_id, movie_id, request, expected);
 }
 
 jlong Java_org_citra_citra_1emu_NativeLibrary_getStateGeneration(JNIEnv*, jobject) {
@@ -1922,31 +2027,19 @@ void Java_org_citra_citra_1emu_NativeLibrary_disableTemporaryFrameLimit(JNIEnv* 
     Settings::ResetTemporaryFrameLimit();
 }
 
-void Java_org_citra_citra_1emu_NativeLibrary_playTimeManagerInit(JNIEnv* env, jobject obj) {
-    play_time_manager = std::make_unique<PlayTime::PlayTimeManager>();
-}
-
-void Java_org_citra_citra_1emu_NativeLibrary_playTimeManagerStart(JNIEnv* env, jobject obj,
-                                                                  jlong title_id) {
-    ptm_current_title_id = title_id;
-    if (play_time_manager) {
-        play_time_manager->SetProgramId(static_cast<u64>(title_id));
-        play_time_manager->Start();
+void Java_org_citra_citra_1emu_NativeLibrary_playTimeManagerInit(JNIEnv*, jobject, jboolean active) {
+    std::scoped_lock lock{play_time_mutex};
+    if (!active) {
+        play_time_manager.reset();
+    } else if (!play_time_manager) {
+        play_time_manager = std::make_unique<PlayTime::PlayTimeManager>();
     }
-}
-
-void Java_org_citra_citra_1emu_NativeLibrary_playTimeManagerStop(JNIEnv* env, jobject obj) {
-    play_time_manager->Stop();
 }
 
 jlong Java_org_citra_citra_1emu_NativeLibrary_playTimeManagerGetPlayTime(JNIEnv* env, jobject obj,
                                                                          jlong title_id) {
-    return static_cast<jlong>(play_time_manager->GetPlayTime(title_id));
-}
-
-jlong Java_org_citra_citra_1emu_NativeLibrary_playTimeManagerGetCurrentTitleId(JNIEnv* env,
-                                                                               jobject obj) {
-    return ptm_current_title_id;
+    std::scoped_lock lock{play_time_mutex};
+    return play_time_manager ? static_cast<jlong>(play_time_manager->GetPlayTime(title_id)) : 0;
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_setInsertedCartridge(JNIEnv* env, jobject obj,
@@ -1983,7 +2076,7 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_deleteVulkanShaderCache(JNIEnv*
                                                                          jlong title_id) {
     std::unique_lock lock{title_gate, std::try_to_lock};
     if (!lock || game_requests.load() || !title_id) return JNI_FALSE;
-    const auto dir = FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) + "vulkan/";
+    const auto dir = AppStorage::VulkanDir();
     bool ok = true;
     for (const std::string_view type : {"vs", "fs", "gs", "pl"}) {
         const auto stem = fmt::format("{}transferable/{:016X}_{}", dir, title_id, type);
@@ -1992,6 +2085,12 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_deleteVulkanShaderCache(JNIEnv*
         bool cleared = true;
         for (const auto suffix : {"_temp.vkch", ".vkch.bak", ".vkch.bad"})
             cleared &= FileUtil::Delete(stem + suffix);
+        if (type == "pl") {
+            for (const auto suffix : {"_temp.vkch.interrupted", ".vkch.bak.interrupted",
+                                      ".vkch.interrupted"}) {
+                cleared &= FileUtil::Delete(stem + suffix);
+            }
+        }
         ok &= cleared && FileUtil::Delete(stem + ".vkch");
     }
     const auto pipeline = dir + "pipeline";

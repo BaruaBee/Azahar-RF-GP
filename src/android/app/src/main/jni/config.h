@@ -28,6 +28,7 @@ private:
 public:
     // Construction parses the files only. Publish on the owner thread.
     void ReadValues();
+    bool CompressCiaInstalls();
     Config(u64 title_id = 0L);
     ~Config();
     static void AddDefaultSettingValue(const std::string& key, const std::string& value);

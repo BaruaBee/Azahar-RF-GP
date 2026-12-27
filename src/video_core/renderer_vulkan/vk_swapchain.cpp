@@ -66,6 +66,10 @@ bool Swapchain::IsOutputOutdated() {
 #endif
 }
 
+bool Swapchain::IsPresentModeOutdated() const {
+    return Settings::IsLowLatencyPacingEnabled() != applied_low_latency;
+}
+
 void Swapchain::SetNativeScale(float scale) {
     const u32 value = scale > 0.f ? std::clamp(static_cast<u32>(scale * 4096.f + 0.5f), 1u, 4096u)
                                   : 0u;
@@ -380,7 +384,8 @@ void Swapchain::SetSurfaceProperties() {
 
     // Select number of images in swap chain, we prefer one buffer in the background to work on
     image_count = capabilities.minImageCount + 1;
-    if (IsFifo() && instance.IsDisplayTimingSupported()) {
+    applied_low_latency = Settings::IsLowLatencyPacingEnabled();
+    if (IsFifo() && instance.IsDisplayTimingSupported() && !applied_low_latency) {
         // Images are queued ahead of the refresh they are meant for: room for one more
         image_count++;
     }

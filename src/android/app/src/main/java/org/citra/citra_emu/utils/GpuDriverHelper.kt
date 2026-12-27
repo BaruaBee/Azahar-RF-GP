@@ -62,7 +62,22 @@ object GpuDriverHelper {
 
     val driverStoragePath: DocumentFile
         get() {
-            // Bypass directory initialization checks
+            val rawRoot = DirectoryInitialization.userRootRawDir()
+            if (rawRoot != null) {
+                val dir = File(rawRoot, "gpu_drivers")
+                if (!dir.exists()) {
+                    dir.mkdirs()
+                }
+                return DocumentFile.fromFile(dir)
+            }
+            val dirUri = CitraApplication.documentsTree.folderUriHelper(
+                "/gpu_drivers",
+                createIfNotExists = true
+            )
+            if (dirUri != null) {
+                DocumentFile.fromTreeUri(CitraApplication.appContext, dirUri)?.let { return it }
+            }
+            // Fallback if documentsTree root isn't initialized yet
             val root = DocumentFile.fromTreeUri(
                 CitraApplication.appContext,
                 Uri.parse(DirectoryInitialization.userPath)
@@ -78,8 +93,12 @@ object GpuDriverHelper {
         Log.error("[GP-Driver] $it")
     }
 
+    private var firstInitialization = true
+
     @Synchronized
     fun initializeDriverParameters(retry: Boolean = false) {
+        val coldStart = firstInitialization
+        firstInitialization = false
         try {
             // Initialize the file redirection directory.
             fileRedirectionPath =
@@ -94,12 +113,12 @@ object GpuDriverHelper {
 
         // Recover a process exit between moving the old selection and committing the new one.
         if (!selection().recover()) {
-            Log.error("[GP-Driver] Cannot recover previous GPU driver")
             hookLibPath = CitraApplication.appContext.applicationInfo.nativeLibraryDir + "/"
             val loader = NativeLibrary.initializeGpuDriver(
                 hookLibPath, driverInstallationPath, null, fileRedirectionPath, false, false
             )
             active = Active(null, false, DriverTrial.Result(loader, DriverTrial.Issue.STORAGE))
+            Log.error("[GP-Driver] requested=unknown loader=$loader issue=STORAGE recovery=pending")
             return
         }
         initializeDirectories()
@@ -140,8 +159,8 @@ object GpuDriverHelper {
             val key = if (builtIn) build else {
                 "$build ${driver.version} ${library.name} ${library.length()} ${library.lastModified()}"
             }
-            DriverTrial.load(record, key, retry, ::system) { probe ->
-                Log.info("[GP-Driver] candidate probe=$probe retry=$retry")
+            DriverTrial.load(record, key, retry, ::system, coldStart) { probe ->
+                Log.info("[GP-Driver] candidate probe=$probe retry=$retry cold_start=$coldStart")
                 NativeLibrary.initializeGpuDriver(
                     hookLibPath, directory, driver.libraryName, fileRedirectionPath, probe,
                     builtIn || library.name.contains("freedreno", ignoreCase = true) ||
@@ -375,7 +394,11 @@ object GpuDriverHelper {
             DriverTrial.Issue.INTERRUPTED -> R.string.gp_driver_interrupted
             DriverTrial.Issue.FAILED -> R.string.gp_driver_failed
             DriverTrial.Issue.INVALID -> R.string.gp_driver_invalid
-            DriverTrial.Issue.STORAGE -> R.string.gp_driver_storage
+            DriverTrial.Issue.STORAGE -> if (state.requested == null) {
+                R.string.gp_driver_recovery
+            } else {
+                R.string.gp_driver_storage
+            }
             DriverTrial.Issue.NONE -> null
         }
         val device = NativeLibrary.lastVulkanDevice()
@@ -410,8 +433,32 @@ object GpuDriverHelper {
             (state.source == null || state.source == sourceId(driver.first))
     }
 
+    val canRetryInstalled: Boolean
+        get() = when (active.result.issue) {
+            DriverTrial.Issue.INTERRUPTED, DriverTrial.Issue.FAILED -> true
+            else -> false
+        }
+
+    @Synchronized
+    fun retryInstalled(): Boolean {
+        if (!canRetryInstalled) return false
+        initializeDriverParameters(retry = true)
+        return active.result.loader == DriverTrial.REQUESTED
+    }
+
     val isFallback: Boolean
         get() = active.requested != null && active.result.loader != DriverTrial.REQUESTED
+
+    fun startupWarning(): String? {
+        val context = CitraApplication.appContext
+        return when {
+            isFallback -> context.getString(R.string.gp_driver_fallback, currentDriverLabel)
+            active.requested == null && active.result.issue == DriverTrial.Issue.STORAGE ->
+                context.getString(R.string.gp_driver_active, currentDriverLabel) + "\n" +
+                    context.getString(R.string.gp_driver_recovery)
+            else -> null
+        }
+    }
 
     @Synchronized
     fun initializeDirectories() {

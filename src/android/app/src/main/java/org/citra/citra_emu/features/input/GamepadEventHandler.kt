@@ -73,6 +73,14 @@ class GamepadEventHandler(
         if (conflict) Toast.makeText(context, R.string.gp_quick_disabled, Toast.LENGTH_SHORT).show()
     }
 
+    fun beginTouch() {
+        quick.resetTouch()
+        refreshProfile()
+    }
+
+    fun handleTouchButton(button: Int, down: Boolean, direct: Boolean): Boolean =
+        quick.input(null, button, down, direct)
+
     fun onDeviceRemoved(deviceId: Int) {
         if (!sessionActive()) {
             reset()
