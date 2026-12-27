@@ -256,7 +256,8 @@ object NativeLibrary {
         }
     }
 
-    external fun run(path: String, launch: Long, startupSlot: Int, externalContent: Array<String>): Int
+    external fun run(path: String, launch: Long, startupSlot: Int, expectedState: Long,
+                     externalContent: Array<String>): Int
 
     // Surface Handling
     external fun surfaceChanged(surf: Surface)
@@ -368,10 +369,10 @@ object NativeLibrary {
         resolutionQuarters: Int
     )
 
-    /**
-     * Updates the latency mode and run-ahead frame count live from the next frame on without
-     * reloading all settings.
-     */
+    /** The current session can still use a different mode from the saved choice. */
+    external fun getActiveLatencyMode(): Int
+
+    /** Preview pacing and run-ahead without reloading input, audio or display settings. */
     external fun setLatencySettings(latencyMode: Int, runAheadFrames: Int)
 
     /**
@@ -506,6 +507,7 @@ object NativeLibrary {
                 title = emulationActivity.getString(R.string.save_load_error)
                 message = when (details) {
                     "SaveFix1:slot_changed" -> emulationActivity.getString(R.string.state_slot_changed)
+                    "SaveFix4:paused_busy" -> emulationActivity.getString(R.string.state_paused_busy)
                     "SaveFix1:model_mismatch" -> emulationActivity.getString(R.string.state_model_mismatch)
                     else -> emulationActivity.getString(
                         R.string.savestate_error_message,
@@ -904,12 +906,17 @@ object NativeLibrary {
     external fun getStateGeneration(): Long
 
     // True means the core accepted this request. Actual I/O runs on its emulation thread.
-    private external fun nativeSaveState(slot: Int, expected: Long, generation: Long): Boolean
+    private external fun nativeSaveState(
+        slot: Int, expected: Long, generation: Long, manualPause: Boolean
+    ): Boolean
     private external fun nativeLoadState(slot: Int, expected: Long, generation: Long): Boolean
 
     // Menu commands and shortcut intents share the reservation made by the gamepad.
-    fun saveState(slot: Int, expected: Long, generation: Long = 0L): Boolean =
-        quickLoadOwner?.active != true && nativeSaveState(slot, expected, generation)
+    fun saveState(slot: Int, expected: Long, generation: Long = 0L): Boolean {
+        val owner = sEmulationActivity.get()?.emulationViewModel?.session ?: return false
+        if (!owner.canAcceptRequests || quickLoadOwner?.active == true) return false
+        return nativeSaveState(slot, expected, generation, owner.manualSaveAllowed)
+    }
 
     fun loadState(slot: Int, generation: Long = 0L, expected: Long = 0L): Boolean =
         quickLoadOwner?.active != true && nativeLoadState(slot, expected, generation)

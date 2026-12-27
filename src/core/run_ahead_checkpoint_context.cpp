@@ -16,13 +16,14 @@ u32 RunAheadCheckpointContext::PreserveRomFSReader(
     if (!reader) {
         return 0;
     }
-    for (std::size_t i = 0; i < preserved_romfs_readers.size(); ++i) {
-        if (preserved_romfs_readers[i].get() == reader.get()) {
+    auto& readers = *active_readers;
+    for (std::size_t i = 0; i < readers.size(); ++i) {
+        if (readers[i].get() == reader.get()) {
             return static_cast<u32>(i + 1);
         }
     }
-    preserved_romfs_readers.push_back(reader);
-    return static_cast<u32>(preserved_romfs_readers.size());
+    readers.push_back(reader);
+    return static_cast<u32>(readers.size());
 }
 
 std::shared_ptr<FileSys::RomFSReader> RunAheadCheckpointContext::LookupRomFSReader(u32 id) const {
@@ -30,21 +31,17 @@ std::shared_ptr<FileSys::RomFSReader> RunAheadCheckpointContext::LookupRomFSRead
         return nullptr;
     }
     const std::size_t idx = static_cast<std::size_t>(id - 1);
-    if (idx < preserved_romfs_readers.size()) {
-        return preserved_romfs_readers[idx];
+    if (idx < active_readers->size()) {
+        return (*active_readers)[idx];
     }
     return nullptr;
 }
 
-u32 RunAheadCheckpointContext::AllocateDiskFileId() {
-    const u32 id = next_disk_file_preserve_id++;
-    if (next_disk_file_preserve_id == 0) {
-        next_disk_file_preserve_id = 1;
-    }
-    return id;
+u64 RunAheadCheckpointContext::AllocateDiskFileId() {
+    return next_disk_file_preserve_id++;
 }
 
-void RunAheadCheckpointContext::StashDiskFile(u32 id, std::unique_ptr<FileUtil::IOFile> io_file) {
+void RunAheadCheckpointContext::StashDiskFile(u64 id, std::unique_ptr<FileUtil::IOFile> io_file) {
     // A file the speculative frame closed is of no use after the rollback: leaving it out makes the
     // restored DiskFile open it again by name.
     if (id == 0 || !io_file || !io_file->IsOpen()) {
@@ -53,7 +50,7 @@ void RunAheadCheckpointContext::StashDiskFile(u32 id, std::unique_ptr<FileUtil::
     preserved_disk_files[id] = std::move(io_file);
 }
 
-std::unique_ptr<FileUtil::IOFile> RunAheadCheckpointContext::TakeDiskFile(u32 id) {
+std::unique_ptr<FileUtil::IOFile> RunAheadCheckpointContext::TakeDiskFile(u64 id) {
     if (id == 0) {
         return nullptr;
     }
@@ -66,14 +63,8 @@ std::unique_ptr<FileUtil::IOFile> RunAheadCheckpointContext::TakeDiskFile(u32 id
     return res;
 }
 
-void RunAheadCheckpointContext::ClearStashedDiskFiles() {
-    preserved_disk_files.clear();
-}
-
 void RunAheadCheckpointContext::Reset() {
-    preserved_romfs_readers.clear();
     preserved_disk_files.clear();
-    next_disk_file_preserve_id = 1;
 }
 
 } // namespace Core

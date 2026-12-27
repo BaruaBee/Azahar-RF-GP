@@ -21,8 +21,11 @@ class CitraDirectoryHelper(
     private val fragmentActivity: FragmentActivity,
     private val lostPermission: Boolean
 ) {
+    private val model get() = ViewModelProvider(fragmentActivity)[HomeViewModel::class.java]
+
     fun showCitraDirectoryDialog(result: Uri) {
         if (CiaQueue.directoryLock.readLockCount > 0) {
+            if (lostPermission) model.setPickingUserDir(false)
             Toast.makeText(fragmentActivity, fragmentActivity.ciaText(
                 "请先退出游戏并等待安装结束后再更换用户目录", "Close games and wait for installation before changing directories."
             ), Toast.LENGTH_LONG).show()
@@ -38,7 +41,6 @@ class CitraDirectoryHelper(
         val flags = Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION
         try {
             fragmentActivity.contentResolver.takePersistableUriPermission(path, flags)
-            val model = ViewModelProvider(fragmentActivity)[HomeViewModel::class.java]
             val manager = fragmentActivity.supportFragmentManager
             if (moveData && previous.toString().isNotEmpty()) {
                 if (model.startCopy(previous, path)) {
@@ -55,6 +57,7 @@ class CitraDirectoryHelper(
         } catch (e: SecurityException) {
             Log.error("[Directory] Access denied: ${e.message}")
         }
+        if (lostPermission) model.setPickingUserDir(false)
         Toast.makeText(fragmentActivity, fragmentActivity.ciaText(
             "未切换目录，请检查权限并等待安装结束。",
             "Directory not changed. Check access and wait for installation."

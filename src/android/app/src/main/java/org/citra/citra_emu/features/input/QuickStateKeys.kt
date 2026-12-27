@@ -35,7 +35,8 @@ internal class QuickStateKeys(private val trigger: (Int) -> Unit) {
     }
 
     private class Held {
-        val signals = mutableSetOf<Int>()
+        val sources = mutableMapOf<Int, Int?>()
+        val signals get() = sources.keys
         val consumed = mutableSetOf<Int>()
         val paused = mutableSetOf<Int>()
         fun down(key: Int) = key !in paused && signals.any { PadRules.canonical(it) == key }
@@ -93,7 +94,7 @@ internal class QuickStateKeys(private val trigger: (Int) -> Unit) {
 
     fun resetTouch() { devices.remove(null) }
 
-    fun input(device: Int?, raw: Int, down: Boolean, direct: Boolean = true): Boolean {
+    fun input(device: Int?, raw: Int, down: Boolean, pointerId: Int? = null): Boolean {
         val touch = device == null
         val save = saveBinding?.takeIf { it.virtual == touch }?.shortcut.orEmpty()
         val load = loadBinding?.takeIf { it.virtual == touch }?.shortcut.orEmpty()
@@ -112,10 +113,12 @@ internal class QuickStateKeys(private val trigger: (Int) -> Unit) {
             return consumed
         }
         // Sliding across adjacent controls must not accidentally overwrite a save.
-        if (!direct) return devices[device]?.consumed?.contains(key) == true
+        if (touch && pointerId == null) return devices[device]?.consumed?.contains(key) == true
         val held = devices.getOrPut(device) { Held() }
+        // Overlapping overlay controls can report the same touch for multiple buttons.
+        if (touch && pointerId in held.sources.values) return key in held.consumed
         val alreadyDown = held.down(key)
-        held.signals.add(raw)
+        held.sources[raw] = pointerId
         if (alreadyDown || key in held.paused) return key in held.consumed
 
         val saving = save.isNotEmpty() && save.all { held.down(it) }

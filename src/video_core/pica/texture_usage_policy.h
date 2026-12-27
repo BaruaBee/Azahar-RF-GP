@@ -30,6 +30,11 @@ public:
         static constexpr u32 ALL_TEXTURE_UNITS_MASK = (1u << NUM_TEXTURE_UNITS) - 1u;
     };
 
+    /// Texture0 through Texture3 are consecutive TEV sources, including procedural texture.
+    [[nodiscard]] static u32 TevUnits(const TexturingRegs::TevStageConfig& stage, u32 index) noexcept {
+        return (Sources(stage, index) >> static_cast<u32>(Source::Texture0)) & 0xFu;
+    }
+
     /// Returns a 3-bit mask of PICA texture units (bits 0..2) that are both hardware-enabled and
     /// actually referenced by the fragment stage (TEV, bump mapping, or shadow lookup).
     [[nodiscard]] static u32 SampledUnits(const RegsInternal& regs) noexcept {
@@ -52,64 +57,9 @@ public:
         }
 
         u32 referenced_mask = 0;
-        using Stage = TexturingRegs::TevStageConfig;
-        using Source = Stage::Source;
-        using Operation = Stage::Operation;
-
-        const auto mark_source = [&](Source src) {
-            switch (src) {
-            case Source::Texture0:
-                referenced_mask |= 1u << 0;
-                break;
-            case Source::Texture1:
-                referenced_mask |= 1u << 1;
-                break;
-            case Source::Texture2:
-                referenced_mask |= 1u << 2;
-                break;
-            default:
-                break;
-            }
-        };
-
-        const auto operand_count = [](Operation op) -> u32 {
-            switch (op) {
-            case Operation::Replace:
-                return 1;
-            case Operation::Modulate:
-            case Operation::Add:
-            case Operation::AddSigned:
-            case Operation::Subtract:
-            case Operation::Dot3_RGB:
-            case Operation::Dot3_RGBA:
-                return 2;
-            case Operation::Lerp:
-            case Operation::MultiplyThenAdd:
-            case Operation::AddThenMultiply:
-            default:
-                // Conservatively inspect all 3 operands for unknown/unmapped opcodes.
-                return 3;
-            }
-        };
-
-        for (const auto& stage : regs.texturing.GetTevStages()) {
-            const u32 c_ops = operand_count(stage.color_op.Value());
-            mark_source(stage.color_source1.Value());
-            if (c_ops >= 2) {
-                mark_source(stage.color_source2.Value());
-            }
-            if (c_ops >= 3) {
-                mark_source(stage.color_source3.Value());
-            }
-
-            const u32 a_ops = operand_count(stage.alpha_op.Value());
-            mark_source(stage.alpha_source1.Value());
-            if (a_ops >= 2) {
-                mark_source(stage.alpha_source2.Value());
-            }
-            if (a_ops >= 3) {
-                mark_source(stage.alpha_source3.Value());
-            }
+        const auto stages = regs.texturing.GetTevStages();
+        for (u32 i = 0; i < stages.size(); ++i) {
+            referenced_mask |= TevUnits(stages[i], i);
         }
 
         if (!regs.lighting.disable) {
@@ -148,61 +98,68 @@ public:
             return false;
         }
 
-        using Stage = TexturingRegs::TevStageConfig;
-        using Source = Stage::Source;
-        using Operation = Stage::Operation;
-
-        const auto operand_count = [](Operation op) -> u32 {
-            switch (op) {
-            case Operation::Replace:
-                return 1;
-            case Operation::Modulate:
-            case Operation::Add:
-            case Operation::AddSigned:
-            case Operation::Subtract:
-            case Operation::Dot3_RGB:
-            case Operation::Dot3_RGBA:
-                return 2;
-            case Operation::Lerp:
-            case Operation::MultiplyThenAdd:
-            case Operation::AddThenMultiply:
-            default:
-                return 3;
-            }
-        };
-
-        const auto is_light_source = [](Source src) noexcept {
-            return src == Source::PrimaryFragmentColor || src == Source::SecondaryFragmentColor;
-        };
-
         const auto stages = regs.texturing.GetTevStages();
-        for (u32 stage_index = 0; stage_index < stages.size(); ++stage_index) {
-            const auto& stage = stages[stage_index];
-            const auto resolve_color = [&](Source src) noexcept {
-                return (stage_index == 0 && src == Source::Previous) ? stage.color_source3.Value()
-                                                                     : src;
-            };
-            const auto resolve_alpha = [&](Source src) noexcept {
-                return (stage_index == 0 && src == Source::Previous) ? stage.alpha_source3.Value()
-                                                                     : src;
-            };
-
-            const u32 c_ops = operand_count(stage.color_op.Value());
-            if (is_light_source(resolve_color(stage.color_source1.Value())) ||
-                (c_ops >= 2 && is_light_source(resolve_color(stage.color_source2.Value()))) ||
-                (c_ops >= 3 && is_light_source(resolve_color(stage.color_source3.Value())))) {
-                return true;
-            }
-
-            const u32 a_ops = operand_count(stage.alpha_op.Value());
-            if (is_light_source(resolve_alpha(stage.alpha_source1.Value())) ||
-                (a_ops >= 2 && is_light_source(resolve_alpha(stage.alpha_source2.Value()))) ||
-                (a_ops >= 3 && is_light_source(resolve_alpha(stage.alpha_source3.Value())))) {
+        const u32 lighting =
+            Bit(Source::PrimaryFragmentColor) | Bit(Source::SecondaryFragmentColor);
+        for (u32 i = 0; i < stages.size(); ++i) {
+            if ((Sources(stages[i], i) & lighting) != 0) {
                 return true;
             }
         }
-
         return false;
+    }
+
+private:
+    using Stage = TexturingRegs::TevStageConfig;
+    using Source = Stage::Source;
+    using Operation = Stage::Operation;
+
+    static constexpr u32 Bit(Source source) noexcept {
+        return 1u << static_cast<u32>(source);
+    }
+
+    static constexpr u32 OperandCount(Operation op) noexcept {
+        switch (op) {
+        case Operation::Replace:
+            return 1;
+        case Operation::Modulate:
+        case Operation::Add:
+        case Operation::AddSigned:
+        case Operation::Subtract:
+        case Operation::Dot3_RGB:
+        case Operation::Dot3_RGBA:
+            return 2;
+        default:
+            return 3;
+        }
+    }
+
+    static u32 Sources(const Stage& stage, u32 index) noexcept {
+        const auto inputs = [index](u32 count, Source first, Source second, Source third) {
+            u32 mask = Bit(first);
+            if (count >= 2) {
+                mask |= Bit(second);
+            }
+            // At stage zero Previous selects the third source of the same channel.
+            if (count == 3 || (index == 0 && (mask & Bit(Source::Previous)))) {
+                mask |= Bit(third);
+            }
+            return mask;
+        };
+        const auto color = stage.color_op.Value();
+        const auto alpha = stage.alpha_op.Value();
+        u32 count = OperandCount(color);
+        // A separate alpha dot product uses the first two RGB operands.
+        const bool dot = alpha == Operation::Dot3_RGB || alpha == Operation::Dot3_RGBA;
+        if (dot && count == 1) {
+            count = 2;
+        }
+        u32 mask = inputs(count, stage.color_source1, stage.color_source2, stage.color_source3);
+        if (color != Operation::Dot3_RGBA && !dot) {
+            mask |= inputs(OperandCount(alpha), stage.alpha_source1, stage.alpha_source2,
+                           stage.alpha_source3);
+        }
+        return mask;
     }
 };
 

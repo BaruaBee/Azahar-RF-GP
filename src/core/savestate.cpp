@@ -18,6 +18,7 @@
 #include <fmt/ranges.h>
 #include <xxhash.h>
 #include "common/archives.h"
+#include "common/external_content.h"
 #include "common/file_util.h"
 #include "common/gpu_fault.h"
 #include "common/logging/log.h"
@@ -55,7 +56,7 @@ struct AzrfSaveStateMetaV1 {
     std::array<char, 64> mod_name{}; ///< Null-terminated active mod summary
     u64_le payload_size{};           ///< Compressed ZSTD payload byte count (0 = absent / legacy)
     u64_le payload_xxh3{};           ///< XXH3-64 hash of compressed ZSTD payload bytes
-    std::array<u8, 16> spare{};      ///< Reserved zeroed bytes for forward extension
+    std::array<u64_le, 2> external_content{}; ///< Previously reserved. Zero for old states.
 };
 static_assert(sizeof(AzrfSaveStateMetaV1) == 128, "AzrfSaveStateMetaV1 must be 128 bytes");
 
@@ -91,31 +92,6 @@ static std::string FixedNullTerminatedString(const char* data, std::size_t max_l
     return std::string(data, len);
 }
 
-static SaveStateCompatibilityPolicy::RuntimeContext BuildRuntimeContext(u64 program_id) {
-    SaveStateCompatibilityPolicy::RuntimeContext ctx{};
-    ctx.is_new_3ds = Settings::values.is_new_3ds.GetValue();
-
-    const System& system = System::GetInstance();
-    if (system.IsPoweredOn()) {
-        u64 active_title_id = 0;
-        if (system.GetAppLoader().ReadProgramId(active_title_id) == Loader::ResultStatus::Success &&
-            active_title_id == program_id) {
-            ctx.game_booted = true;
-            ctx.memory_mode = system.GetCurrentMemoryMode();
-            const auto snap = Loader::BootCode::CurrentSnapshot(program_id);
-            if (snap.valid) {
-                ctx.base_code_hash = snap.base_code_hash;
-                ctx.patched_code_hash = snap.patched_code_hash;
-                ctx.extra_bss_size = snap.extra_bss_size;
-                ctx.has_external_code_patch = snap.has_external_code_patch;
-                ctx.has_external_exheader = snap.has_external_exheader;
-                ctx.mod_name = snap.mod_name;
-            }
-        }
-    }
-    return ctx;
-}
-
 static void FillAzrfMeta(AzrfSaveStateMetaV1& meta, u64 program_id, u8 memory_mode) {
     meta = {};
     meta.magic = azrf_meta_magic;
@@ -142,10 +118,17 @@ static void FillAzrfMeta(AzrfSaveStateMetaV1& meta, u64 program_id, u8 memory_mo
         std::memcpy(meta.mod_name.data(), snap.mod_name.data(), copy_len);
     }
     meta.hw_flags = flags;
+    const auto ids = FileUtil::GetExternalContentIds();
+    std::copy(ids.begin(), ids.end(), meta.external_content.begin());
 }
 
 static bool HasAzrfMeta(const CSTHeader& header) {
     return header.azrf_meta.magic == azrf_meta_magic;
+}
+
+static bool HasRequiredContent(const CSTHeader& header) {
+    const auto& ids = header.azrf_meta.external_content;
+    return !HasAzrfMeta(header) || FileUtil::MatchesExternalContent({ids[0], ids[1]});
 }
 
 static bool IsLegacyAzaharRfTag(std::string_view tag) {
@@ -182,7 +165,7 @@ static std::string GetSaveStatePath(u64 program_id, u64 movie_id, u32 request) {
 }
 
 static bool ValidateSaveState(const CSTHeader& header, SaveStateInfo& info, u64 program_id,
-                              u64 movie_id) {
+                              u64 movie_id, const SaveStateCompatibilityPolicy::RuntimeContext& runtime_ctx) {
     if (header.filetype != header_magic_bytes) {
         LOG_WARNING(Core, "Invalid save state file {}",
                     GetSaveStatePath(program_id, movie_id, info.slot));
@@ -233,7 +216,6 @@ static bool ValidateSaveState(const CSTHeader& header, SaveStateInfo& info, u64 
         .mod_name = meta_mod_name,
     };
 
-    const auto runtime_ctx = BuildRuntimeContext(program_id);
     const auto eval = SaveStateCompatibilityPolicy::EvaluateHeader(header_input, runtime_ctx);
     info.risk_flags = eval.risk_flags;
     info.warning_summary = eval.summary;
@@ -309,7 +291,7 @@ static u64 StateToken(const CSTHeader& header, u64 size, std::span<const u8> tai
 // Compare the on-disk header, size and trailing bytes (checksum on current saves).
 // This is a change detector, not a substitute for full validation at load time.
 static SaveStateInfo InspectSlot(const StateDirectory& directory, u64 program_id, u64 movie_id,
-                                 u32 request) {
+                                 u32 request, const SaveStateCompatibilityPolicy::RuntimeContext& runtime_ctx) {
     SaveStateInfo info{};
     info.slot = request;
     const auto path = GetSaveStatePath(program_id, movie_id, request);
@@ -328,7 +310,7 @@ static SaveStateInfo InspectSlot(const StateDirectory& directory, u64 program_id
     const auto size = file.GetSize();
     if (!file || size <= sizeof(header) + prefix.size() ||
         file.ReadBytes(&header, sizeof(header)) != sizeof(header) ||
-        !ValidateSaveState(header, info, program_id, movie_id) ||
+        !ValidateSaveState(header, info, program_id, movie_id, runtime_ctx) ||
         file.ReadBytes(prefix.data(), prefix.size()) != prefix.size() ||
         prefix != StateIO::ZstdMagic || !file.Seek(size - tail.size(), SEEK_SET) ||
         file.ReadBytes(tail.data(), tail.size()) != tail.size() || !file.Close()) {
@@ -340,7 +322,7 @@ static SaveStateInfo InspectSlot(const StateDirectory& directory, u64 program_id
 }
 
 static u64 CheckSaveTarget(u64 program_id, u64 movie_id, u32 slot, u64 expected) {
-    const auto current = InspectSlot(StateDirectory{}, program_id, movie_id, slot);
+    const auto current = InspectSlot(StateDirectory{}, program_id, movie_id, slot, {});
     if (current.unavailable || current.status == SaveStateInfo::ValidationStatus::BuildMismatch ||
         (expected && expected != current.token)) {
         throw std::runtime_error("SaveFix1:slot_changed");
@@ -355,7 +337,7 @@ bool DeleteSaveState(u64 program_id, u64 movie_id, u32 request, u64 expected) {
     // Share the publish lock with Commit. A stale card must not remove a newer save.
     std::scoped_lock lock{StateIO::slot_mutex};
     const StateDirectory directory;
-    const auto current = InspectSlot(directory, program_id, movie_id, request);
+    const auto current = InspectSlot(directory, program_id, movie_id, request, {});
     if (current.unavailable || current.token != expected) {
         return false;
     }
@@ -366,6 +348,7 @@ bool DeleteSaveState(u64 program_id, u64 movie_id, u32 request, u64 expected) {
 std::vector<SaveStateInfo> ListSaveStates(u64 program_id, u64 movie_id, bool include_recovery,
                                           bool quick_only) {
     std::vector<SaveStateInfo> result;
+    const auto runtime_ctx = System::GetInstance().StateRuntimeContext(program_id);
     std::scoped_lock lock{StateIO::slot_mutex};
     const StateDirectory directory;
     const auto count = quick_only ? 1u : SaveStateSlotCount + (include_recovery ? 1u : 0u);
@@ -374,7 +357,7 @@ std::vector<SaveStateInfo> ListSaveStates(u64 program_id, u64 movie_id, bool inc
             break;
         }
         for (u32 slot = 0; slot < count; ++slot) {
-            auto info = InspectSlot(directory, program_id, movie_id, slot | kind);
+            auto info = InspectSlot(directory, program_id, movie_id, slot | kind, runtime_ctx);
             if (info.token == EmptySlot || (info.unavailable && (!include_recovery || kind))) {
                 continue;
             }
@@ -534,11 +517,14 @@ void System::LoadState(u32 slot) {
     // validate header
     SaveStateInfo info;
     info.slot = slot;
-    if (!ValidateSaveState(header, info, title_id, movie_id)) {
+    if (!ValidateSaveState(header, info, title_id, movie_id, StateRuntimeContext(title_id))) {
         throw std::runtime_error("Invalid savestate");
     }
     if (info.status == SaveStateInfo::ValidationStatus::BuildMismatch) {
         throw StateBuildMismatch(info.build_name);
+    }
+    if (!HasRequiredContent(header)) {
+        throw std::runtime_error("Savestate requires the original external update or DLC");
     }
 
     const auto t_header = std::chrono::steady_clock::now();
@@ -706,7 +692,7 @@ bool System::LoadStateBuffer(std::vector<u8> buffer) {
         return false;
     }
 
-    if (header.program_id != title_id) {
+    if (header.program_id != title_id || !HasRequiredContent(header)) {
         LOG_ERROR(Core, "Save state isn't for the current game");
         return false;
     }

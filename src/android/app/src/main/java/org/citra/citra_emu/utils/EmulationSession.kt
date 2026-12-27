@@ -11,9 +11,12 @@ internal class EmulationSession private constructor(val id: Long) {
     var manualPause = false
     var running = false
         private set
+    var manualSaveAllowed = false
+        private set
     private var pendingExit = 0
     private var pendingStateError: String? = null
-    private var resumeSlot: Int? = null
+    data class ResumeLoad(val slot: Int, val generation: Long, val token: Long)
+    private var resumeLoad: ResumeLoad? = null
 
     // Retained on rotation, discarded on relaunch or a change of native title.
     private var overwriteGeneration = 0L
@@ -25,21 +28,17 @@ internal class EmulationSession private constructor(val id: Long) {
         overwriteGeneration = generation
     }
 
-    var resumeGeneration = 0L
-        private set
-
-    fun queueResumeLoad(slot: Int, generation: Long = 0L): Boolean {
-        if (!canAcceptRequests || slot < 0 || resumeSlot != null) return false
+    fun queueResumeLoad(slot: Int, generation: Long = 0L, token: Long = 0L): Boolean {
+        if (!canAcceptRequests || slot < 0 || resumeLoad != null) return false
         if (stage == Stage.READY && generation == 0L) return false
         // Before the launch callback there is no running generation to bind yet.
-        resumeGeneration = if (stage == Stage.READY) generation else 0L
-        resumeSlot = slot
+        resumeLoad = ResumeLoad(slot, if (stage == Stage.READY) generation else 0L, token)
         return true
     }
 
-    fun takeResumeLoad(): Int? {
+    fun takeResumeLoad(): ResumeLoad? {
         if (!active || stage != Stage.READY || !running) return null
-        return resumeSlot.also { resumeSlot = null }
+        return resumeLoad.also { resumeLoad = null }
     }
 
     fun takeStateError(): String? {
@@ -55,7 +54,9 @@ internal class EmulationSession private constructor(val id: Long) {
     // The old and new view can see surface and lifecycle events in either order.
     fun transition(resumed: Boolean, surfaceReady: Boolean, confirmingExit: Boolean): Action {
         if (!canAcceptRequests) return Action.NONE
-        val next = resumed && surfaceReady && !manualPause && !confirmingExit
+        val ready = resumed && surfaceReady && !confirmingExit
+        manualSaveAllowed = ready && manualPause
+        val next = ready && !manualPause
         if (next == running) return Action.NONE
         running = next
         if (!running) return Action.PAUSE

@@ -13,6 +13,7 @@
 #include "common/thread.h"
 #include "common/trace_markers.h"
 #include "core/frontend/emu_window.h"
+#include "video_core/renderer_vulkan/vk_display_policy.h"
 #include "video_core/renderer_vulkan/vk_front_buffer.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -538,13 +539,14 @@ Frame* PresentWindow::GetRenderFrame() {
 
 void PresentWindow::BindLate(Frame* frame) {
     CITRA_TRACE_SCOPE("Vulkan::WaitDisplayImage");
-    const auto start = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point start;
     Frame* image = nullptr;
     {
         std::unique_lock lock{queue_mutex};
         if (free_queue.empty()) {
             waits_for_image = true;
             frame_cv.notify_all();
+            start = std::chrono::steady_clock::now();
             late_waits = true;
             UpdateImageWait();
         }
@@ -552,6 +554,11 @@ void PresentWindow::BindLate(Frame* frame) {
             throw GpuFault::Cancelled{};
         }
         if (late_waits) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start);
+            ++image_waits.count;
+            image_waits.total += elapsed;
+            image_waits.longest = std::max(image_waits.longest, elapsed);
             late_waits = false;
             UpdateImageWait();
         }
@@ -576,11 +583,6 @@ void PresentWindow::BindLate(Frame* frame) {
     frame->image_acquired = image->image_acquired;
     frame->acquire_slot = image->acquire_slot;
     frame->bound = image;
-    late_count.fetch_add(1, std::memory_order_relaxed);
-    late_wait_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                std::chrono::steady_clock::now() - start)
-                                                .count()),
-                           std::memory_order_relaxed);
 }
 
 void PresentWindow::UpdateImageWait() {
@@ -828,14 +830,10 @@ void PresentWindow::DirectPresentThread(std::stop_token token) {
         frame_cv.notify_all();
         if (swapchain.NeedsRecreation()) {
             RemakeImages(true, token);
-        } else if (IsOutdated()) {
+        } else if (swapchain.IsOutputOutdated()) {
             RemakeImages(false, token);
         }
     }
-}
-
-bool PresentWindow::IsOutdated() {
-    return swapchain.IsOutputOutdated() || swapchain.IsPresentModeOutdated();
 }
 
 bool PresentWindow::AcquireAhead(std::chrono::nanoseconds patience, std::stop_token token) {
@@ -843,23 +841,38 @@ bool PresentWindow::AcquireAhead(std::chrono::nanoseconds patience, std::stop_to
     // (What waits for an image meanwhile waits for the GPU first, and for the display from when
     // the GPU is free for one until the display gives one: see UpdateImageWait)
     const auto set_display_has_none = [this](bool none) {
-        std::scoped_lock lock{queue_mutex};
+        // Called under queue_mutex. Only an actual change during a late bind can
+        // change the pacer's wait interval. Repeated empty polls need no pacer lock.
+        const bool changed = display_has_none != none;
         display_has_none = none;
-        UpdateImageWait();
+        if (changed && late_waits) {
+            UpdateImageWait();
+        }
     };
-    if (!gpu->IsFree(acquire_ticks[next_acquire_slot])) {
-        set_display_has_none(false);
-        if (patience.count() == 0) {
+    const u64 tick = acquire_ticks[next_acquire_slot];
+    const bool poll = patience.count() == 0;
+    if (!(poll ? AcquireSlotPolicy::Poll(*gpu, tick) : gpu->IsFree(tick))) {
+        {
+            std::scoped_lock lock{queue_mutex};
+            set_display_has_none(false);
+        }
+        if (poll) {
             return false;
         }
-        gpu->Wait(acquire_ticks[next_acquire_slot]);
+        gpu->Wait(tick);
     }
     const vk::Semaphore semaphore = acquire_semaphores[next_acquire_slot];
-    set_display_has_none(true);
+    {
+        std::scoped_lock lock{queue_mutex};
+        set_display_has_none(true);
+    }
     const std::optional<u32> image = swapchain.Acquire(semaphore, patience);
-    set_display_has_none(!image && !swapchain.NeedsRecreation());
     if (!image) {
         if (swapchain.NeedsRecreation()) {
+            {
+                std::scoped_lock lock{queue_mutex};
+                set_display_has_none(false);
+            }
             RemakeImages(true, token);
         }
         return false;
@@ -870,6 +883,7 @@ bool PresentWindow::AcquireAhead(std::chrono::nanoseconds patience, std::stop_to
     next_acquire_slot = (next_acquire_slot + 1) % static_cast<u32>(acquire_semaphores.size());
     {
         std::scoped_lock lock{queue_mutex};
+        set_display_has_none(false);
         free_queue.push(&frame);
         images_held++;
     }
@@ -1028,12 +1042,7 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
         UpdateDisplay();
     };
 
-#ifdef ANDROID
     if (swapchain.IsOutputOutdated()) [[unlikely]] {
-        recreate_swapchain(false);
-    }
-#endif
-    if (swapchain.IsPresentModeOutdated()) [[unlikely]] {
         recreate_swapchain(false);
     }
 

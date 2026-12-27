@@ -31,6 +31,7 @@
 #include "core/hle/service/am/am.h"
 #include "core/hle/service/fs/archive.h"
 #include "core/hle/service/fs/fs_user.h"
+#include "core/hle/service/system_save.h"
 #include "core/hw/aes/key.h"
 #include "core/hw/unique_data.h"
 
@@ -325,8 +326,9 @@ void FS_USER::RenameFile(Kernel::HLERequestContext& ctx) {
               src_filename_type, src_filename_size, src_file_path.DebugStr(), dest_filename_type,
               dest_filename_size, dest_file_path.DebugStr());
 
-    if (!archives.ArchiveIsSlow(src_archive_handle) &&
-        !archives.ArchiveIsSlow(dest_archive_handle) && !Settings::values.async_fs_operations) {
+    if (system.IsRunAheadSpeculating() ||
+        (!archives.ArchiveIsSlow(src_archive_handle) &&
+         !archives.ArchiveIsSlow(dest_archive_handle) && !Settings::values.async_fs_operations)) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
         rb.Push(archives.RenameFileBetweenArchives(src_archive_handle, src_file_path,
                                                    dest_archive_handle, dest_file_path));
@@ -576,8 +578,9 @@ void FS_USER::RenameDirectory(Kernel::HLERequestContext& ctx) {
               src_dirname_type, src_dirname_size, src_dir_path.DebugStr(), dest_dirname_type,
               dest_dirname_size, dest_dir_path.DebugStr());
 
-    if (!archives.ArchiveIsSlow(src_archive_handle) &&
-        !archives.ArchiveIsSlow(dest_archive_handle) && !Settings::values.async_fs_operations) {
+    if (system.IsRunAheadSpeculating() ||
+        (!archives.ArchiveIsSlow(src_archive_handle) &&
+         !archives.ArchiveIsSlow(dest_archive_handle) && !Settings::values.async_fs_operations)) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
         rb.Push(archives.RenameDirectoryBetweenArchives(src_archive_handle, src_dir_path,
                                                         dest_archive_handle, dest_dir_path));
@@ -1358,7 +1361,9 @@ void FS_USER::AddSeed(Kernel::HLERequestContext& ctx) {
     u64 title_id{rp.Pop<u64>()};
     LOG_INFO(Service_FS, "Adding seed for title_id={:016X}", title_id);
     FileSys::Seed::Data seed{rp.PopRaw<FileSys::Seed::Data>()};
-    FileSys::AddSeed({title_id, seed, {}});
+    if (!DeferSystemSaveWrite(system)) {
+        FileSys::AddSeed({title_id, seed, {}});
+    }
     IPC::RequestBuilder rb{rp.MakeBuilder(1, 0)};
     rb.Push(ResultSuccess);
 }
@@ -1367,7 +1372,7 @@ void FS_USER::DeleteSeed(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
     u64 title_id{rp.Pop<u64>()};
 
-    bool found = FileSys::DeleteSeed(title_id);
+    const bool found = DeferSystemSaveWrite(system) || FileSys::DeleteSeed(title_id);
 
     IPC::RequestBuilder rb{rp.MakeBuilder(1, 0)};
     rb.Push(found ? ResultSuccess

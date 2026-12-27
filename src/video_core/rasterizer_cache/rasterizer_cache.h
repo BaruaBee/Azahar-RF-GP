@@ -773,7 +773,9 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
         .detail_width = console_detail ? dst_params.width : 0,
         .detail_height = console_detail ? dst_params.height : 0,
     };
-    runtime.BlitTextures(src_surface, dst_surface, texture_blit);
+    if (!runtime.BlitTextures(src_surface, dst_surface, texture_blit)) {
+        return false;
+    }
 
     InvalidateRegion(dst_params.addr, dst_params.size, dst_surface_id);
     return true;
@@ -857,7 +859,7 @@ typename T::Sampler& RasterizerCache<T>::GetSampler(
 }
 
 template <class T>
-void RasterizerCache<T>::CopySurface(Surface& src_surface, Surface& dst_surface,
+bool RasterizerCache<T>::CopySurface(Surface& src_surface, Surface& dst_surface,
                                      SurfaceInterval copy_interval) {
     MICROPROFILE_SCOPE(RasterizerCache_CopySurface);
     CITRA_TRACE_SCOPE_DETAIL("Surface::Copy");
@@ -880,7 +882,7 @@ void RasterizerCache<T>::CopySurface(Surface& src_surface, Surface& dst_surface,
             .value = src_surface.MakeClearValue(copy_addr, dst_surface.pixel_format),
         };
         runtime.ClearTexture(dst_surface, clear);
-        return;
+        return true;
     }
 
     // Another surface takes its contents from this one. Unless that is the same guest surface
@@ -927,7 +929,7 @@ void RasterizerCache<T>::CopySurface(Surface& src_surface, Surface& dst_surface,
             .dst_offset = {dst_rect.left, dst_rect.bottom},
             .extent = {src_rect.GetWidth(), src_rect.GetHeight()},
         };
-        runtime.CopyTextures(src_surface, dst_surface, copy);
+        return runtime.CopyTextures(src_surface, dst_surface, copy);
     } else {
         const TextureBlit blit = {
             .src_level = src_surface.LevelOf(copy_addr),
@@ -935,7 +937,7 @@ void RasterizerCache<T>::CopySurface(Surface& src_surface, Surface& dst_surface,
             .src_rect = src_rect,
             .dst_rect = dst_rect,
         };
-        runtime.BlitTextures(src_surface, dst_surface, blit);
+        return runtime.BlitTextures(src_surface, dst_surface, blit);
     }
 }
 
@@ -1131,8 +1133,8 @@ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo
             .src_rect = rect,
             .dst_rect = tmp_surface.GetScaledRect(),
         };
-        runtime.BlitTextures(src_surface, tmp_surface, blit);
-        return tmp_surface_id;
+        return runtime.BlitTextures(src_surface, tmp_surface, blit) ? tmp_surface_id
+                                                                   : NULL_SURFACE_ID;
     }
     if (info.width != (min_width << max_level) || info.height != (min_height << max_level)) {
         LOG_CRITICAL(HW_GPU, "Texture size ({}x{}) does not support required mipmap level ({})",
@@ -2129,9 +2131,11 @@ bool RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
                 notify_validated(copy_interval);
                 continue;
             }
-            CopySurface(copy_surface, surface, copy_interval);
-            notify_validated(copy_interval);
-            continue;
+            if (CopySurface(copy_surface, surface, copy_interval)) {
+                notify_validated(copy_interval);
+                continue;
+            }
+            // Unsupported blit: keep the interval invalid for the fallback paths below.
         }
 
         // Try to find surface in cache with different format

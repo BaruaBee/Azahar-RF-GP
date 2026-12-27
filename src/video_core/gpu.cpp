@@ -2380,9 +2380,7 @@ void GPU::PrepareForStateLoad(bool for_run_ahead) {
     }
 }
 
-void GPU::PrepareForRunAheadAfterTimingRestore() {
-    const IdleToken idle = WaitIdle();
-    (void)idle;
+void GPU::PrepareForRunAheadAfterTimingRestore(IdleToken) {
     impl->signal_interrupt = nullptr;
     impl->deliver_interrupt = nullptr;
     impl->pica.SetInterruptHandler(impl->signal_interrupt);

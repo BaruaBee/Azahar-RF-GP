@@ -120,11 +120,17 @@ public:
         return copy_meter.Take()[0];
     }
 
-    /// Frames whose image of the display was waited for on the render thread and for how long
-    /// in all, since this was last called
-    std::pair<u32, std::chrono::nanoseconds> TakeLateImages() {
-        return {late_count.exchange(0, std::memory_order_relaxed),
-                std::chrono::nanoseconds{late_wait_ns.exchange(0, std::memory_order_relaxed)}};
+    struct ImageWaits {
+        u32 count{};
+        std::chrono::nanoseconds total{};
+        std::chrono::nanoseconds longest{};
+    };
+
+    ImageWaits TakeImageWaits() {
+        std::scoped_lock lock{queue_mutex};
+        const auto result = image_waits;
+        image_waits = {};
+        return result;
     }
 
     /// Recreates the render frame to match provided parameters.
@@ -198,8 +204,6 @@ private:
     /// With queue_mutex held: tells the pacer whether a frame waits for the display to have an
     /// image free, after either side of that changed
     void UpdateImageWait();
-    /// Whether something changed that the swapchain was made for
-    bool IsOutdated();
 
     /// Tells the frame pacer and the hitch tracker about the display behind the swapchain.
     void UpdateDisplay();
@@ -300,9 +304,7 @@ private:
     } image_shape{};
     std::atomic_bool closing{};
     std::atomic_bool redraw_requested{};
-    /// For the log: frames that got their image late, and for how long the render thread waited
-    std::atomic<u32> late_count{};
-    std::atomic<u64> late_wait_ns{};
+    ImageWaits image_waits{}; // Protected by queue_mutex, like late_waits.
 };
 
 } // namespace Vulkan

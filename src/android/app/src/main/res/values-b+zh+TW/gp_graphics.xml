@@ -17,7 +17,6 @@
     <string name="gp_smart_texture_summary">已選擇 GP 智慧增強，可在此調整細節。</string>
     <string name="gp_sampling_summary">控制貼圖像素的混合方式。想增強文字與立繪，可選「GP 智慧增強」。</string>
     <string name="gp_sampling_running">結束遊戲後可切換 GP 智慧增強。</string>
-    <string name="gp_sampling_vulkan_only">控制貼圖像素的混合方式。GP 智慧增強僅在 Vulkan 下生效。</string>
     <string name="gp_filter_summary">繪製前放大貼圖。倍率越高，顯示記憶體用量越大。</string>
     <string name="gp_smart_filter_saved">GP 使用原始貼圖。濾鏡選擇會保留，切換至其他取樣模式後恢復。</string>
     <string name="gp_enhancement_settings">自訂 GP 智慧增強</string>

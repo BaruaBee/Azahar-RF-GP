@@ -78,8 +78,8 @@ class GamepadEventHandler(
         refreshProfile()
     }
 
-    fun handleTouchButton(button: Int, down: Boolean, direct: Boolean): Boolean =
-        quick.input(null, button, down, direct)
+    fun handleTouchButton(button: Int, down: Boolean, pointerId: Int?): Boolean =
+        quick.input(null, button, down, pointerId)
 
     fun onDeviceRemoved(deviceId: Int) {
         if (!sessionActive()) {

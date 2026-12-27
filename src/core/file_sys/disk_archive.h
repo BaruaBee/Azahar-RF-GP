@@ -45,7 +45,7 @@ public:
 protected:
     Mode mode;
     std::unique_ptr<FileUtil::IOFile> file;
-    mutable u32 run_ahead_preserve_id = 0;
+    mutable u64 run_ahead_preserve_id = 0;
 
     DiskFile() = default;
 
@@ -70,7 +70,7 @@ private:
                 bool has_file = false;
                 ar >> has_file;
                 if (has_file) {
-                    u32 id = 0;
+                    u64 id = 0;
                     u64 pos = 0;
                     std::string fname;
                     ar >> id >> pos >> fname;

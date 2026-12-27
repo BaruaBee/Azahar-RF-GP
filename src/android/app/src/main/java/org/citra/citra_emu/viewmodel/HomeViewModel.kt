@@ -22,6 +22,8 @@ import kotlinx.coroutines.withContext
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.R
+import org.citra.citra_emu.features.settings.model.CitraSettings
+import org.citra.citra_emu.features.settings.utils.SettingsFile
 import org.citra.citra_emu.utils.CiaQueue
 import org.citra.citra_emu.utils.CitraDirectoryHelper
 import org.citra.citra_emu.utils.FileUtil
@@ -99,6 +101,11 @@ class HomeViewModel : ViewModel() {
     }
 
     fun setUserDir(activity: FragmentActivity, dir: String) {
+        // A new root can omit entries that were set in the previous one.
+        val settings = CitraSettings.activeSettings
+        settings.gameId = null
+        settings.clearAll()
+        SettingsFile.loadGlobalSettings(settings)
         ViewModelProvider(activity)[GamesViewModel::class.java].reloadGames(true)
         _userDir.value = dir
     }

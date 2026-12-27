@@ -1309,6 +1309,12 @@ public:
     /// Returns whether the title has an import pending.
     bool IsTitleImportPending(u64 title_id) const;
 
+    // Live host files and pending import records cannot survive a checkpoint restore.
+    bool HasImportContext() const {
+        return cia_installing || importing_title || !import_title_contexts.empty() ||
+               !import_content_contexts.empty();
+    }
+
     void ForceO3DSDeviceID() {
         force_old_device_id = true;
     }

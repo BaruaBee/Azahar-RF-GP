@@ -241,6 +241,15 @@ class HomeSettingsFragment : Fragment() {
                 )
             },
             HomeSetting(
+                R.string.gp_changelog,
+                R.string.gp_changelog_description,
+                R.drawable.ic_gp_history,
+                {
+                    exitTransition = MaterialSharedAxis(MaterialSharedAxis.X, true)
+                    findNavController().navigate(R.id.action_homeSettingsFragment_to_changelogFragment)
+                }
+            ),
+            HomeSetting(
                 R.string.preferences_theme,
                 R.string.theme_and_color_description,
                 R.drawable.ic_palette,

@@ -27,7 +27,7 @@ val gpStandalone = providers.gradleProperty("gpStandalone").orNull == "true"
 val gpPerfLab = providers.gradleProperty("gpPerfLab").orNull == "true"
 // Keep the RC package stable across candidates. Removing the RC tag restores
 // the release IDs, labels and signing configuration together.
-val gpVersion = "1.1.2-gp-097eb754f-rc-internal"
+val gpVersion = "1.1.3-gp-097eb754f"
 val gpRc = "-rc" in gpVersion
 val separateRc = gpRc && providers.gradleProperty("gpUpgradeCandidate").orNull != "true"
 
@@ -87,7 +87,8 @@ android {
         applicationId = "org.azahar_emu.azahar"
         minSdk = 29
         targetSdk = 37
-        versionCode = maxOf(34588645, autoVersion)
+        // Both official variants must keep the same code across separate Gradle runs.
+        versionCode = if (gpRc || gpPerfLab) autoVersion else 34669504
         versionName = gpVersion + if (gpPerfLab) "-perflab2" else ""
 
         ndk {

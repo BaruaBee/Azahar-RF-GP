@@ -847,7 +847,8 @@
 
     <string name="latency_and_run_ahead">输入延迟与帧预运行</string>
     <string name="latency_mode">延迟模式</string>
-    <string name="latency_mode_description">低延迟会自动调整每帧开始的时间，缩短按键到画面响应的间隔。超低延迟需要 Android 13 及以上和支持的高刷新率屏幕。遇到卡顿时可选标准模式。</string>
+    <string name="latency_mode_restart">当前为%1$s，重启游戏后切换</string>
+    <string name="latency_mode_description">低延迟会自动调整每帧开始的时间，缩短按键到画面响应的间隔。超低延迟需要 Android 13 及以上和支持的高刷新率屏幕。切入或退出超低延迟需重启游戏。</string>
     <string name="latency_mode_standard">标准</string>
     <string name="latency_mode_low_latency">低延迟（自动调整帧延时）</string>
     <string name="latency_mode_direct_front_buffer">超低延迟（直接前缓冲，实验性）</string>

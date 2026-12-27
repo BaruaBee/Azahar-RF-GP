@@ -15,6 +15,11 @@ fun main() {
         prepareConfigProfile(root, "")
         val solo = File(legacy, "solo")
         val rc = File(legacy, "rc")
+        solo.writeText("occupied")
+        check(runCatching { prepareConfigProfile(root, "solo") }.exceptionOrNull() is java.io.IOException)
+        check(solo.readText() == "occupied" && global.readText() == "texture_sampling=2")
+        check(legacy.list()!!.none { it.startsWith(".solo-") })
+        check(solo.delete())
         for (profile in listOf(solo, rc)) {
             prepareConfigProfile(root, profile.name)
             check(File(profile, "config.ini").readBytes().contentEquals(global.readBytes()))

@@ -92,7 +92,7 @@ std::optional<u64> PicaCore::SmallDrawOutputs(bool is_indexed) {
     }
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
     const bool index_u16 = index_info.format != 0;
-    const VertexLoader loader(memory, pipeline);
+    const VertexLoader loader(memory, pipeline, is_indexed);
     ShaderUnit shader_unit;
     ShaderEngine& engine = EngineForFewVertices();
     u64 hash = 0;
@@ -131,7 +131,7 @@ bool PicaCore::SmallDrawTextureSpan(bool is_indexed, u32 which, Common::Vec2<f32
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
     const bool index_u16 = index_info.format != 0;
 
-    const VertexLoader loader(memory, pipeline);
+    const VertexLoader loader(memory, pipeline, is_indexed);
     ShaderUnit shader_unit;
     ShaderEngine& engine = EngineForFewVertices();
     low = {std::numeric_limits<f32>::max(), std::numeric_limits<f32>::max()};
@@ -196,7 +196,7 @@ bool PicaCore::SmallDrawBox(bool is_indexed, DrawBox& box, bool apply_wide) {
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
     const bool index_u16 = index_info.format != 0;
 
-    const VertexLoader loader(memory, pipeline);
+    const VertexLoader loader(memory, pipeline, is_indexed);
     ShaderUnit shader_unit;
     ShaderEngine& engine = EngineForFewVertices();
 
@@ -264,7 +264,7 @@ bool PicaCore::IsMultiQuadFullScreenFlat(bool is_indexed) {
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
     const bool index_u16 = index_info.format != 0;
 
-    const VertexLoader loader(memory, pipeline);
+    const VertexLoader loader(memory, pipeline, is_indexed);
     ShaderUnit shader_unit;
     ShaderEngine& engine = EngineForFewVertices();
     WideScreenPolicy::MultiQuadFlatClassifier classifier;
@@ -316,7 +316,7 @@ bool PicaCore::CoversViewport(bool is_indexed, bool* exactly) {
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
     const bool index_u16 = index_info.format != 0;
 
-    const VertexLoader loader(memory, pipeline);
+    const VertexLoader loader(memory, pipeline, is_indexed);
     ShaderUnit shader_unit;
     ShaderEngine& engine = EngineForFewVertices();
 
@@ -580,7 +580,7 @@ bool PicaCore::ForDrawnTriangles(bool is_indexed, u32 most_vertices, f32& width,
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
     const bool index_u16 = index_info.format != 0;
 
-    const VertexLoader loader(memory, pipeline);
+    const VertexLoader loader(memory, pipeline, is_indexed);
     ShaderUnit shader_unit;
     // A mesh is shaded with the vertex shader made into host code, which is made for it here
     // once if the host has not been shading on the CPU with it: hundreds of vertices with
@@ -1085,7 +1085,7 @@ bool PicaCore::SmallDrawOutputHash(bool is_indexed, u64& hash) {
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
     const bool index_u16 = index_info.format != 0;
 
-    const VertexLoader loader(memory, pipeline);
+    const VertexLoader loader(memory, pipeline, is_indexed);
     ShaderUnit shader_unit;
     ShaderEngine& engine = EngineForFewVertices();
     // The output registers that are switched on, which is what the rasterizer is given of a
@@ -1127,7 +1127,7 @@ std::optional<std::array<u8, 4>> PicaCore::VertexColourOfDraw(bool is_indexed) {
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
     const bool index_u16 = index_info.format != 0;
 
-    const VertexLoader loader(memory, pipeline);
+    const VertexLoader loader(memory, pipeline, is_indexed);
     ShaderUnit shader_unit;
     ShaderEngine& engine = EngineForFewVertices();
     std::array<u8, 4> colour{};
@@ -1181,7 +1181,7 @@ std::optional<float> PicaCore::VertexDepthOfDraw(bool is_indexed) {
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
     const bool index_u16 = index_info.format != 0;
 
-    const VertexLoader loader(memory, pipeline);
+    const VertexLoader loader(memory, pipeline, is_indexed);
     ShaderUnit shader_unit;
     ShaderEngine& engine = EngineForFewVertices();
     // As the fragment shader and the viewport's depth range work it out (see
@@ -1261,7 +1261,7 @@ u32 PicaCore::OwnPixelUnitsOfDraw(bool is_indexed) {
     }
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
     const bool index_u16 = index_info.format != 0;
-    const VertexLoader loader(memory, pipeline);
+    const VertexLoader loader(memory, pipeline, is_indexed);
     ShaderUnit shader_unit;
     ShaderEngine& engine = EngineForFewVertices();
     const f32 half_width = f24::FromRaw(rasterizer.viewport_size_x).ToFloat32();
@@ -1326,7 +1326,7 @@ bool PicaCore::VisitDrawVertices(bool is_indexed, DrawVertices& vertices, Inspec
             if (!data)
                 return false;
         }
-        const VertexLoader loader(memory, pipeline);
+        const VertexLoader loader(memory, pipeline, is_indexed);
         ShaderUnit shader_unit;
         ShaderEngine& engine = EngineForFewVertices();
         for (u32 i = 0; i < count; ++i) {
@@ -1703,7 +1703,7 @@ bool PicaCore::TextureRowsOfDraw(bool is_indexed, VideoCore::DrawTextureRows& ro
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
     const bool index_u16 = index_info.format != 0;
 
-    const VertexLoader loader(memory, pipeline);
+    const VertexLoader loader(memory, pipeline, is_indexed);
     ShaderUnit shader_unit;
     ShaderEngine& engine = EngineForFewVertices();
 
@@ -1855,7 +1855,7 @@ bool PicaCore::PixelCopyOfDraw(bool is_indexed, VideoCore::DrawPixelCopy& copy) 
     }
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
     const bool index_u16 = index_info.format != 0;
-    const VertexLoader loader(memory, pipeline);
+    const VertexLoader loader(memory, pipeline, is_indexed);
     ShaderUnit shader_unit;
     ShaderEngine& engine = EngineForFewVertices();
     const f32 half_width = f24::FromRaw(rasterizer.viewport_size_x).ToFloat32();

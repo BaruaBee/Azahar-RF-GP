@@ -224,19 +224,8 @@ bool RepeatedEyeRule::LeavesOut(DrawFacts& facts) {
         if (with_output) {
             first.back().has_output = facts.OutputHash(first.back().output);
         }
-        for (const auto& texture : regs.texturing.GetTextures()) {
-            if (!texture.enabled) {
-                continue;
-            }
-            const PAddr address = texture.config.GetPhysicalAddress();
-            if (std::find(sampled.begin(), sampled.end(), address) != sampled.end()) {
-                continue;
-            }
-            if (sampled.size() < MAX_SAMPLED) {
-                sampled.push_back(address);
-            } else {
-                too_many_sampled = true;
-            }
+        if (!too_many_sampled && !sampled.Record(regs.texturing, MAX_SAMPLED)) {
+            too_many_sampled = true;
         }
     };
     // (A clear within a run that began with none is one more draw of that run)
@@ -255,7 +244,7 @@ bool RepeatedEyeRule::LeavesOut(DrawFacts& facts) {
         first_unclear = !clears;
         first_clear_state =
             clears && !mesh_clears && regs.lighting.disable ? facts.StateHash(true) : 0;
-        sampled.clear();
+        sampled.Clear();
         too_many_sampled = false;
         // (What the clear puts out is kept: see where the second run is compared)
         record(true);
@@ -269,6 +258,17 @@ bool RepeatedEyeRule::LeavesOut(DrawFacts& facts) {
         }
     }
     return false;
+}
+
+void RepeatedEyeRule::OnOtherWork(PAddr start, PAddr end) {
+    if (phase == Phase::Idle) {
+        return;
+    }
+    if (start < target_end && target < end) {
+        EndPass("another write to its target");
+    } else if (too_many_sampled || sampled.Overlaps(start, end)) {
+        EndPass("another write to a texture of its draws");
+    }
 }
 
 Vote RepeatedEyeRule::OnTransfer(const TransferFacts& facts) {
@@ -304,23 +304,8 @@ Vote RepeatedEyeRule::OnTransfer(const TransferFacts& facts) {
             watched_went_left = false;
         }
     }
+    OnOtherWork(facts.dest, facts.dest_end);
     if (phase == Phase::Idle) {
-        return Vote::Carry;
-    }
-    if (facts.dest < target_end && target < facts.dest_end) {
-        EndPass("a transfer wrote to its target");
-        return Vote::Carry;
-    }
-    // What the draws sample has to be the same for both runs
-    bool feeds = too_many_sampled;
-    for (const PAddr address : sampled) {
-        feeds = feeds || (address >= facts.dest && address < facts.dest_end);
-    }
-    if (feeds) {
-        CITRA_FRAME_DUMP("  a run of {} draws from a clear is not followed: {}", first.size(),
-                         too_many_sampled ? "it samples too many textures"
-                                          : "this writes to a texture of its draws");
-        EndPass("a transfer wrote to a texture of its draws");
         return Vote::Carry;
     }
     if (!(facts.source < target_end && target < facts.source_end)) {
@@ -429,9 +414,7 @@ Vote RepeatedEyeRule::OnFill(const FillFacts& facts) {
     if (!allowed) {
         return Vote::Carry;
     }
-    if (phase != Phase::Idle && facts.start < target_end && target < facts.end) {
-        EndPass("a fill of its target came between");
-    }
+    OnOtherWork(facts.start, facts.end);
     return Vote::Carry;
 }
 

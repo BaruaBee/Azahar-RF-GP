@@ -452,6 +452,7 @@ ARM_Dynarmic::ARM_Dynarmic(Core::System& system_, Memory::MemorySystem& memory_,
                            Core::ExclusiveMonitor& exclusive_monitor_)
     : ARM_Interface(core_id_, timer_), system(system_), memory(memory_),
       cb(std::make_unique<DynarmicUserCallbacks>(*this)),
+      jit_built_for_run_ahead(Settings::values.run_ahead_frames.GetValue() > 0),
       exclusive_monitor{dynamic_cast<Core::DynarmicExclusiveMonitor&>(exclusive_monitor_)} {
     if (auto page_table = memory.GetCurrentPageTable()) {
         SetPageTable(page_table);
@@ -780,8 +781,8 @@ void ARM_Dynarmic::ServeBreak([[maybe_unused]] int signal) {
 std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
     Dynarmic::A32::UserConfig config;
     config.callbacks = cb.get();
-    const bool run_ahead_enabled = Settings::values.run_ahead_frames.GetValue() > 0;
-    jit_built_for_run_ahead = run_ahead_enabled;
+    // All cached page tables must use one mode until SyncRunAheadJitMode rebuilds them.
+    const bool run_ahead_enabled = jit_built_for_run_ahead;
     if (!run_ahead_enabled && !code_cache) {
         if (JitCodeCache* const store = system.GetJitCodeCache()) {
             code_cache = std::make_unique<DynarmicCodeCache>(*store, cp15_state);
@@ -794,20 +795,14 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
         config.code_cache = nullptr;
     }
     if (current_page_table) {
-        // Host MMU access, if it is in use: an access goes straight to the address in the
-        // host's view of the address space, and where that faults (nothing of the emulated
-        // system's memory is there) the block is made again with a look into the page table
-        // for that access. When Run-Ahead is enabled, leave config.page_table null alongside
-        // fastmem so rare fallback stores go through MemoryWrite* (which logs dirty pages)
-        // instead of writing directly to SharedBacking and bypassing AddressSpaceView PROT_READ.
         if (u8* const view = current_page_table->pointers.HostView()) {
             config.fastmem_pointer = reinterpret_cast<std::uintptr_t>(view);
             config.fastmem_guard_size = current_page_table->pointers.HostViewGuard();
             config.page_access = current_page_table->pointers.HostViewAccess();
-            if (!run_ahead_enabled) {
-                config.page_table = &current_page_table->GetPointerArray();
-            }
-        } else {
+        }
+        // Direct page-table stores bypass dirty tracking. Without a protected host view
+        // (e.g. 16 KiB host pages), every Run-Ahead store must use MemoryWrite*.
+        if (!run_ahead_enabled) {
             config.page_table = &current_page_table->GetPointerArray();
         }
     }

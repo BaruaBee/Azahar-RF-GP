@@ -980,7 +980,6 @@ bool FrontBuffer::Present(const FrameInput& in, bool is_main_window, bool is_low
 #ifdef ANDROID
     std::scoped_lock lock{impl->mutex};
     const auto& api = GetAndroidFrontApi();
-    const bool enabled = Settings::IsDirectFrontBufferEnabled();
 
     const double reported_active_hz = static_cast<double>(
         (is_main_window ? g_primary_active_refresh_hz : g_secondary_active_refresh_hz)
@@ -1019,7 +1018,7 @@ bool FrontBuffer::Present(const FrameInput& in, bool is_main_window, bool is_low
         !impl->platform_failed;
 
     const auto eligibility = impl->policy.EvaluateEligibility({
-        .enabled = enabled,
+        .enabled = true, // Only a window created in direct mode owns this front buffer.
         .is_main_window = is_main_window,
         .is_low_refresh_rate = is_low_refresh_rate,
         .is_vsync_enabled = is_vsync_enabled,

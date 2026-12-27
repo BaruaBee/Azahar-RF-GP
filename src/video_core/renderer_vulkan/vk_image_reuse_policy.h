@@ -6,6 +6,55 @@
 
 namespace Vulkan {
 
+// Only predict an image creation flag. Whether to read in place remains a draw decision.
+class InputAttachmentPolicy {
+public:
+    struct Thresholds {
+        /// Keep one recent target per screen, evicting the least recently read.
+        static constexpr unsigned CAPACITY = 2;
+        /// Match the existing read-in-place lifetime in RasterizerVulkan (in VBlanks).
+        static constexpr unsigned LIFETIME = 300;
+    };
+
+    struct Key {
+        unsigned addr, width, height, stride, format;
+        bool tiled;
+        bool operator==(const Key&) const = default;
+    };
+
+    void Reset() {
+        *this = {};
+    }
+
+    void TickFrame() {
+        for (auto& entry : recent) {
+            if (entry.remaining) {
+                --entry.remaining;
+            }
+        }
+    }
+
+    void Note(Key key) {
+        if (recent[0].key != key) {
+            recent[1] = recent[0];
+        }
+        recent[0] = {key, Thresholds::LIFETIME};
+    }
+
+    bool Wants(Key key, bool eligible) const {
+        return eligible && std::ranges::any_of(recent, [&](const auto& entry) {
+            return entry.remaining && entry.key == key;
+        });
+    }
+
+private:
+    struct Entry {
+        Key key{};
+        unsigned remaining{};
+    };
+    Entry recent[Thresholds::CAPACITY]{};
+};
+
 class ImageReusePolicy {
     using Size = ImagePoolPolicy::Size;
     using Time = ImagePoolPolicy::Time;

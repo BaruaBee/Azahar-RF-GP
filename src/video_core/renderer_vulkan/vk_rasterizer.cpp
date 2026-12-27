@@ -278,6 +278,7 @@ void RasterizerVulkan::TickFrame() {
 #endif
     // The save deadline is measured in seconds. Poll it once per frame, not once per draw.
     pipeline_cache.SaveDriverPipelineDiskCacheWhenDue();
+    runtime.input_attachments.TickFrame();
     res_cache.TickFrame();
     runtime.FreeRetired();
 #ifdef __ANDROID__
@@ -1600,11 +1601,15 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
                          "framebuffer from here on",
                          color_target.addr);
             }
+            if (!color_target.read_in_place || color_target.read_in_place_frame != frame) {
+                runtime.input_attachments.Note(runtime.InputKey(color_target));
+            }
             color_target.read_in_place = true;
             color_target.read_in_place_frame = frame;
             own_pixel_units = hints.own_pixel_units;
         } else if (color_target.read_in_place &&
-                   frame - color_target.read_in_place_frame > READ_IN_PLACE_FRAMES) {
+                   frame - color_target.read_in_place_frame >
+                       InputAttachmentPolicy::Thresholds::LIFETIME) {
             color_target.read_in_place = false;
         }
         // (For the target as it is now: other images, or passes of the other kind)
@@ -1750,11 +1755,11 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
         vs_data_dirty = true;
     }
 
-    // A mandatory CPU fallback already has its final static state. Overlap
+    // CPU triangle batches already have their final static state. Overlap
     // compilation with LUT, uniform and vertex uploads. Still prefer a ready
     // stand-in and keep the normal wait if neither pipeline is ready.
     GraphicsPipeline* early_pipeline = nullptr;
-    if (!accelerate && waiting_cpu_batch && !stand_in_cpu_draw) {
+    if (!accelerate && !stand_in_cpu_draw && (waiting_cpu_batch || !stand_in)) {
         early_pipeline = pipeline_cache.FindPipeline(pipeline_info, !stand_in, !stand_in);
     }
 
@@ -2133,6 +2138,10 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
         // not made yet, and what its slot held went to the driver as one, right after a save state
         // was loaded: Fire Emblem Awakening, which leaves a cube in a unit it switches off.)
         if (((sampled_units >> texture_index) & 1u) == 0) {
+            // Unit 0 already bound the unfiltered atlas here for edge sampling.
+            if (texture_index == 1 && Pica::Shader::TextureConfig::UsesBaseEdges(ui_hd)) {
+                continue;
+            }
             const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID);
             const auto view = empty_view(is_cube(texture.config.type.Value()));
             bind(texture_index, view, null_sampler.Handle());
@@ -2792,12 +2801,14 @@ void RasterizerVulkan::ClearAll(bool flush) {
     CHECKED_GPU_SIDE("RasterizerVulkan::ClearAll");
     renderpass_cache.ResetForStateLoad();
     bound_target.valid = false;
+    runtime.input_attachments.Reset();
     res_cache.ClearAll(flush);
     in_place_data.Reset();
 }
 
 void RasterizerVulkan::ResetHeuristics([[maybe_unused]] bool preserve_ui_atlases) {
     CHECKED_GPU_SIDE("RasterizerVulkan::ResetHeuristics");
+    runtime.input_attachments.Reset();
     if (auto* images = instance.Images()) {
         images->ResetReuse();
     }

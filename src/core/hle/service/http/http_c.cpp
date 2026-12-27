@@ -32,6 +32,7 @@
 #include "core/hle/romfs.h"
 #include "core/hle/service/fs/archive.h"
 #include "core/hle/service/http/http_c.h"
+#include "core/hle/service/system_save.h"
 #include "core/hw/aes/key.h"
 #include "core/memory.h"
 
@@ -2095,6 +2096,10 @@ void HTTP_C::RegisterURLReplacement(Kernel::HLERequestContext& ctx) {
         return;
     }
 
+    if (DeferSystemSaveWrite(Core::System::GetInstance())) {
+        rb.Push(ResultSuccess);
+        return;
+    }
     Result res = url_replacer.AddRule(pattern, replacement)
                      ? ResultSuccess
                      : Result{ErrorDescription::InvalidCombination, ErrorModule::HTTP,
@@ -2117,7 +2122,12 @@ void HTTP_C::UnregisterURLReplacement(Kernel::HLERequestContext& ctx) {
     std::string pattern(reinterpret_cast<const char*>(pattern_buf.data()),
                         std::min(static_cast<size_t>(pattern_size), pattern_buf.size()));
 
-    bool deleted = url_replacer.DeleteRule(pattern);
+    IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
+    if (DeferSystemSaveWrite(Core::System::GetInstance())) {
+        rb.Push(ResultSuccess);
+        return;
+    }
+    const bool deleted = url_replacer.DeleteRule(pattern);
     Result res = deleted ? ResultSuccess
                          : Result{ErrorDescription::NotFound, ErrorModule::HTTP,
                                   ErrorSummary::NotFound, ErrorLevel::Info};
@@ -2125,7 +2135,6 @@ void HTTP_C::UnregisterURLReplacement(Kernel::HLERequestContext& ctx) {
         url_replacer.Save();
     }
 
-    IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
     rb.Push(res);
 }
 

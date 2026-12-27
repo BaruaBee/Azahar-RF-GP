@@ -64,4 +64,17 @@ private:
     unsigned reported{};
 };
 
+// A nonblocking image request must not enter the retry backoff solely because the
+// render thread has not published the latest GPU timeline value yet.
+struct AcquireSlotPolicy {
+    template <typename Progress>
+    static bool Poll(Progress& progress, std::uint64_t tick) {
+        if (progress.IsFree(tick)) {
+            return true;
+        }
+        progress.Refresh();
+        return progress.IsFree(tick);
+    }
+};
+
 } // namespace Vulkan

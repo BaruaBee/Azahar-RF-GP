@@ -258,7 +258,7 @@ static const char* RestoreFailureCause(const std::exception& error) {
     return "other";
 }
 
-System::ResultStatus System::RunLoop(bool tight_loop) try {
+System::ResultStatus System::RunLoop(bool tight_loop, bool paused_save) try {
     save_failed = false;
     if (GpuFault::Failed()) [[unlikely]] {
         return ResultStatus::ErrorCoreExceptionRaised;
@@ -280,9 +280,11 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
     }
 #endif
 
-    ProcessPendingWork();
-    if (gpu) {
-        gpu->DeliverInterrupts();
+    if (!paused_save) {
+        ProcessPendingWork();
+        if (gpu) {
+            gpu->DeliverInterrupts();
+        }
     }
 
     Signal signal{Signal::None};
@@ -295,6 +297,10 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
             save_state_request_status != SaveStateStatus::SAVING) {
             signal = current_signal;
             param = signal_param;
+            // Stop or a replacement launch can clear the frontend pause before consumption.
+            if (signal == Signal::Save && save_requested_paused) {
+                paused_save = true;
+            }
             if (signal == Signal::Load || signal == Signal::Save) {
                 save_state_request_status = signal == Signal::Load ? SaveStateStatus::LOADING
                                                                   : SaveStateStatus::SAVING;
@@ -333,9 +339,9 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
 
     if (save_state_request_status == SaveStateStatus::LOADING && kernel.get() &&
         !kernel->AreAsyncOperationsPending()) {
-        run_ahead.DisengageForSaveState();
-        const u32 slot = save_state_slot;
         SCOPE_EXIT({ finish_request(); });
+        run_ahead.FinishPendingFrame();
+        const u32 slot = save_state_slot;
         LOG_INFO(Core, "Begin load of slot {}", slot);
         try {
             System::LoadState(slot);
@@ -366,7 +372,7 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
     } else if (save_state_request_status == SaveStateStatus::SAVING && kernel.get() &&
                !kernel->AreAsyncOperationsPending()) {
         SCOPE_EXIT({ finish_request(); });
-        run_ahead.DisengageForSaveState();
+        run_ahead.FinishPendingFrame();
         const u32 slot = save_state_slot;
         LOG_INFO(Core, "Begin save to slot {}", slot);
         try {
@@ -381,15 +387,19 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
         frame_limiter.WaitOnce();
         return ResultStatus::Success;
     } else if (save_state_request_status != SaveStateStatus::NONE &&
-               (std::chrono::steady_clock::now() - save_state_request_time) >
-                   std::chrono::seconds(5)) {
+               (paused_save || (std::chrono::steady_clock::now() - save_state_request_time) >
+                                   std::chrono::seconds(5))) {
         save_failed = save_state_request_status == SaveStateStatus::SAVING;
         finish_request();
         LOG_ERROR(Core, "Cannot perform save state operation due to pending async operations");
-        status_details = "Cannot perform save state operation due to pending async operations";
+        status_details = paused_save ? "SaveFix4:paused_busy"
+                                     : "Cannot perform save state operation due to pending async operations";
         return ResultStatus::ErrorSavestate;
     }
 
+    if (paused_save) {
+        return ResultStatus::Success;
+    }
     if (run_ahead.IsBoundaryPending()) {
         run_ahead.ProcessBoundary();
         if (run_ahead.IsStopRequested()) {
@@ -671,6 +681,11 @@ System::ResultStatus System::RunLoop(bool tight_loop) try {
     }
 
     return status;
+} catch (const RunAheadController::RestoreError& e) {
+    is_powered_on = false;
+    status_details = e.what();
+    LOG_ERROR(Core, "[RUNAHEAD] {}", status_details);
+    return ResultStatus::ErrorCoreExceptionRaised;
 } catch (const GpuFault::Cancelled&) {
     return ResultStatus::ErrorCoreExceptionRaised;
 } catch (const std::system_error& err) {
@@ -726,9 +741,16 @@ void System::NotifyPendingWork() {
     pending_work_event.Set();
 }
 
-bool System::SendSignal(System::Signal signal, u32 param, u64 expected_state, u64 generation) {
+bool System::SendSignal(System::Signal signal, u32 param, u64 expected_state, u64 generation,
+                        bool paused_save) {
     std::scoped_lock lock{signal_mutex};
-    return SendSignalLocked(signal, param, expected_state, generation);
+    if (!SendSignalLocked(signal, param, expected_state, generation)) {
+        return false;
+    }
+    if (signal == Signal::Save) {
+        save_requested_paused = paused_save;
+    }
+    return true;
 }
 
 bool System::SendSignalLocked(Signal signal, u32 param, u64 expected_state, u64 generation) {
@@ -990,11 +1012,22 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
 
     Service::CFG::LogGuestConfig(*this);
 
+    // Publish values only. Android may still be listing slots when the guest shuts down.
+    const auto snap = Loader::BootCode::CurrentSnapshot(title_id);
     // Reset counters and set time origin to current frame
     StartPerfInterval();
     {
         std::scoped_lock lock{signal_mutex};
         ++state_generation;
+        state_context = {.game_booted = true,
+                         .is_new_3ds = Settings::values.is_new_3ds.GetValue(),
+                         .memory_mode = GetCurrentMemoryMode(),
+                         .has_external_code_patch = snap.has_external_code_patch,
+                         .has_external_exheader = snap.has_external_exheader,
+                         .extra_bss_size = snap.extra_bss_size,
+                         .base_code_hash = snap.base_code_hash,
+                         .patched_code_hash = snap.patched_code_hash,
+                         .mod_name = snap.mod_name};
         changing_title = false;
     }
     return status;
@@ -1433,6 +1466,14 @@ void System::SetStatus(ResultStatus new_status, const char* details) {
     }
 }
 
+SaveStateCompatibilityPolicy::RuntimeContext System::StateRuntimeContext(u64 program_id) {
+    std::scoped_lock lock{signal_mutex};
+    if (!changing_title && state_context.game_booted && running_title_id.load() == program_id) {
+        return state_context;
+    }
+    return {.is_new_3ds = Settings::values.is_new_3ds.GetValue()};
+}
+
 u8 System::GetCurrentMemoryMode() const {
     if (m_mem_mode.has_value()) {
         return *m_mem_mode;
@@ -1505,6 +1546,7 @@ void System::Shutdown(bool is_deserializing) {
             current_signal = after_save = Signal::None;
             has_pending_signal.store(false, std::memory_order_relaxed);
             changing_title = true;
+            state_context = {};
             m_chainloadpath.clear();
             m_mem_mode.reset();
             save_state_request_status = SaveStateStatus::NONE;
@@ -1780,6 +1822,10 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
                      "init");
         require_init(gpu != nullptr, "init_gpu");
         require_init(kernel != nullptr, "init_kernel");
+        {
+            std::scoped_lock lock{signal_mutex};
+            state_context.memory_mode = static_cast<u8>(mem_mode);
+        }
         require_init(memory != nullptr, "init_memory");
         require_init(cpu_cores.size() == num_cores, "init_cpu");
         t_init = SteadyClock::now();

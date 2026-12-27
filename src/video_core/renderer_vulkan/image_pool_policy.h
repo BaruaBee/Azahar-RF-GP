@@ -25,13 +25,7 @@ struct Thresholds {
     static constexpr auto IDLE = std::chrono::seconds{12};
     /// Space out releases to avoid repeated growth and trimming across scenes.
     static constexpr auto COOLDOWN = std::chrono::seconds{90};
-    /// The compact allocation path targets devices with at most 4 GiB of physical RAM.
-    static constexpr Size LOW_RAM_LIMIT = 4096 * MiB;
 };
-
-constexpr bool LowRam(Size pages, Size page_bytes) {
-    return pages && page_bytes && pages <= Thresholds::LOW_RAM_LIMIT / page_bytes;
-}
 
 // Keep the normal prefetch threshold until we have observed a spare block
 // staying empty. A new burst still gets space for the next colour/depth pair.
@@ -42,12 +36,12 @@ constexpr Size Reserve(Size request, bool compact, Size capacity = BlockBytes) {
 
 constexpr bool CanTrim(std::size_t blocks, Size available, Time now, Time last_growth,
                        Time next_trim, bool busy, Size capacity = BlockBytes) {
-    return !busy && blocks > 1 && available >= capacity + Thresholds::TRIM_RESERVE &&
+    return !busy && blocks > 1 &&
+           available >= capacity + Thresholds::TRIM_RESERVE * capacity / BlockBytes &&
            now >= next_trim && now - last_growth >= Thresholds::IDLE;
 }
 
-constexpr bool IdleBlock(Size used, Time since, Time now, Size largest_remaining_range) {
-    return used == 0 && now - since >= Thresholds::IDLE &&
-           largest_remaining_range >= Thresholds::MIN_FREE_RANGE;
+constexpr Size MinFreeRange(Size capacity) {
+    return Thresholds::MIN_FREE_RANGE * capacity / BlockBytes;
 }
 } // namespace Vulkan::ImagePoolPolicy

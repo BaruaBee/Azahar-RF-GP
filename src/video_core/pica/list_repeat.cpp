@@ -45,27 +45,12 @@
 #include "video_core/shader/debug_data.h"
 #include "video_core/shader/shader.h"
 #include "video_core/shader/shader_interpreter.h"
+#include "video_core/texture/texture_decode.h"
 #include "video_core/work_rules.h"
 
 namespace Pica {
 
 using namespace DebugUtils;
-
-namespace {
-
-/// Nibbles a texel of a texture format takes in memory, the ETC ones included (4 and 8 bits)
-u32 TextureNibbles(TexturingRegs::TextureFormat format) {
-    switch (format) {
-    case TexturingRegs::TextureFormat::ETC1:
-        return 1;
-    case TexturingRegs::TextureFormat::ETC1A4:
-        return 2;
-    default:
-        return TexturingRegs::NibblesPerPixel(format);
-    }
-}
-
-} // Anonymous namespace
 
 PicaCore::ListRepeatFigures PicaCore::TakeListRepeatFigures() {
     ListRepeat& repeat = *list_repeat;
@@ -108,6 +93,18 @@ void PicaCore::ForgetListRepeats() {
 }
 
 namespace {
+
+// A list can replace both attachments without going through OnTransfer or OnFill.
+void NotifyRestore(VideoCore::WorkRules& rules, const auto& record) {
+    const auto& fb = record.target_regs.framebuffer.framebuffer;
+    const u32 pixels = fb.GetWidth() * fb.GetHeight();
+    const PAddr color = fb.GetColorBufferPhysicalAddress();
+    rules.OtherWork(color, color + pixels * FramebufferRegs::BytesPerColorPixel(fb.color_format));
+    if (record.keep_depth) {
+        const PAddr depth = fb.GetDepthBufferPhysicalAddress();
+        rules.OtherWork(depth, depth + pixels * FramebufferRegs::BytesPerDepthPixel(fb.depth_format));
+    }
+}
 
 /// Temporarily switches `internal.framebuffer` and `internal.rasterizer` to the target state
 /// captured on the first kept draw of a command list, restoring the current registers on exit.
@@ -527,7 +524,7 @@ bool PicaCore::RunListChecking(const u8* head, u32 size) {
     }
     if (same) {
         if (work_rules != nullptr) {
-            work_rules->OtherWork();
+            NotifyRestore(*work_rules, record);
         }
         same = WithListTarget(regs.internal, record.target_regs, [&] {
             return rasterizer->RestoreListResult(static_cast<u32>(&record - repeat.records.data()),
@@ -616,7 +613,7 @@ bool PicaCore::RepeatOnDraw(bool is_indexed, Facts& facts) {
             }
             const u32 slot = static_cast<u32>(&record - repeat.records.data());
             if (work_rules != nullptr) {
-                work_rules->OtherWork();
+                NotifyRestore(*work_rules, record);
             }
             const bool restored = WithListTarget(regs.internal, record.target_regs, [&] {
                 return rasterizer->RestoreListResult(slot, record.area, record.keep_depth);
@@ -1013,12 +1010,14 @@ bool PicaCore::RepeatDrawKey(bool is_indexed, u64& key) {
             highest = most;
         }
     }
-    for (const auto& loader : attributes.attribute_loaders) {
+    for (std::size_t i = 0; i < std::size(attributes.attribute_loaders); ++i) {
+        const auto& loader = attributes.attribute_loaders[i];
         if (loader.component_count == 0 || loader.byte_count == 0) {
             continue;
         }
-        const PAddr addr = base + loader.data_offset + lowest * loader.byte_count;
-        const u32 bytes = (highest - lowest + 1) * loader.byte_count;
+        const u32 stride = attributes.GetLoaderStride(i, is_indexed);
+        const PAddr addr = base + loader.data_offset + lowest * stride;
+        const u32 bytes = (highest - lowest + 1) * stride;
         if (memory.PhysicalBytesFrom(addr) < bytes) {
             return fail(VertexData);
         }
@@ -1061,8 +1060,7 @@ bool PicaCore::RepeatDrawKey(bool is_indexed, u64& key) {
         }
         const u32 width = texture.config.width;
         const u32 height = texture.config.height;
-        const u32 nibbles = TextureNibbles(texture.format);
-        const u32 bytes = width * height * nibbles / 2;
+        const u32 bytes = Texture::TextureBytes(texture);
         std::array<PAddr, 6> faces{texture.config.GetPhysicalAddress()};
         u32 face_count = 1;
         if (type == TextureType::TextureCube) {
@@ -1084,8 +1082,7 @@ bool PicaCore::RepeatDrawKey(bool is_indexed, u64& key) {
                 Common::Vec2<f32> high{};
                 if (first_draw || type != TextureType::Texture2D || addr != own_color ||
                     width != fb_width || height != fb_height ||
-                    nibbles * 4 !=
-                        FramebufferRegs::BytesPerColorPixel(framebuffer.color_format) * 8 ||
+                    bytes != color_bytes ||
                     !SmallDrawTextureSpan(is_indexed, set, low, high) || low.x < 0.f ||
                     low.y < 0.f || high.x > 1.f || high.y > 1.f) {
                     if (!repeat.checking) {

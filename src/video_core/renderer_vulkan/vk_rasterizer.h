@@ -159,9 +159,6 @@ private:
     boost::container::static_vector<vk::Image, 12> draw_reads;
     bool draw_reads_known{};
     void TellDrawReads();
-    /// A target is no longer drawn as one that is read in place (VideoCore::SurfaceBase::
-    /// read_in_place) when no draw has read it so for this many frames
-    static constexpr u32 READ_IN_PLACE_FRAMES = 300;
 
     /// Syncs all utility textures in the fragment shader.
     void SyncUtilityTextures(const Framebuffer* framebuffer);

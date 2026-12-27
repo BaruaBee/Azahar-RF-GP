@@ -280,7 +280,6 @@
     <string name="use_limit_frames_ahead_of_gpu_description">Limits how many frames ahead of the GPU the emulation thread can be. Enabling can decrease input latency, but may reduce performance.</string>
     <string name="latency_and_run_ahead">Latency &amp; Run-Ahead</string>
     <string name="latency_mode">Latency Mode</string>
-    <string name="latency_mode_description">Balances input lag against hitch tolerance. Low-latency uses Auto Frame Delay on all screens; Ultra-low-latency bypasses Android’s display queue at 60 Hz on 120 Hz+ screens (Android 13+) and falls back automatically when unsupported.</string>
     <string name="latency_mode_standard">Standard</string>
     <string name="latency_mode_low_latency">Low-latency (Auto Frame Delay)</string>
     <string name="latency_mode_direct_front_buffer">Ultra-low-latency (Direct front-buffer, Experimental)</string>

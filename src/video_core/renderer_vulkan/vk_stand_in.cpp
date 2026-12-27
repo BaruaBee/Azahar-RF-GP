@@ -15,6 +15,7 @@
 #include "common/hash.h"
 #include "common/logging/log.h"
 #include "video_core/host_shaders/vulkan_stand_in_frag.h"
+#include "video_core/pica/texture_usage_policy.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_shader_timing.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -114,27 +115,6 @@ s32 ValueOf(Source source) {
         return VALUE_PREVIOUS;
     default:
         return VALUE_ZERO;
-    }
-}
-
-/// How many of its three operands an operation takes
-u32 OperandsOf(Operation operation) {
-    switch (operation) {
-    case Operation::Replace:
-        return 1;
-    case Operation::Modulate:
-    case Operation::Add:
-    case Operation::AddSigned:
-    case Operation::Subtract:
-    case Operation::Dot3_RGB:
-    case Operation::Dot3_RGBA:
-        return 2;
-    case Operation::Lerp:
-    case Operation::MultiplyThenAdd:
-    case Operation::AddThenMultiply:
-        return 3;
-    default:
-        return 0;
     }
 }
 
@@ -595,11 +575,6 @@ bool StandInConfigure(const FSConfig& fs, const Pica::Shader::UserConfig& user,
 
     // A bit for each unit something takes
     u32 units_taken = 0;
-    const auto take = [&units_taken](Source source) {
-        if (source >= Source::Texture0 && source <= Source::Texture3) {
-            units_taken |= 1u << (static_cast<u32>(source) - static_cast<u32>(Source::Texture0));
-        }
-    };
 
     // The combiner stages, up to the last that does anything
     for (u32 index = 0; index < texture.tev_stages.size(); index++) {
@@ -648,7 +623,7 @@ bool StandInConfigure(const FSConfig& fs, const Pica::Shader::UserConfig& user,
                                          stage.alpha_modifier3.Value()};
         const Operation color_op = stage.color_op.Value();
         const Operation alpha_op = stage.alpha_op.Value();
-        const bool alpha_of_color = color_op == Operation::Dot3_RGBA;
+        units_taken |= Pica::TextureUsagePolicy::TevUnits(stage, index);
         for (u32 n = 0; n < 3; n++) {
             const Operand color = ColorOperand(color_modifiers[n], color_sources[n]);
             out.red[n] = color.red;
@@ -656,16 +631,10 @@ bool StandInConfigure(const FSConfig& fs, const Pica::Shader::UserConfig& user,
             out.blue[n] = color.blue;
             out.color_sign[n] = color.sign;
             out.color_add[n] = color.add;
-            if (n < OperandsOf(color_op)) {
-                take(color_sources[n]);
-            }
             const Operand alpha = AlphaOperand(alpha_modifiers[n], alpha_sources[n]);
             out.alpha[n] = alpha.red;
             out.alpha_sign[n] = alpha.sign;
             out.alpha_add[n] = alpha.add;
-            if (!alpha_of_color && n < OperandsOf(alpha_op)) {
-                take(alpha_sources[n]);
-            }
         }
         out.red.w = static_cast<s32>(color_op);
         out.green.w = static_cast<s32>(alpha_op);

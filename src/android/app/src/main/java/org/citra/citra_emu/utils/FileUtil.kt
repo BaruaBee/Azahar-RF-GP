@@ -548,23 +548,6 @@ object FileUtil {
         }
     }
 
-    fun copyToExternalStorage(sourceFile: Uri, destinationDir: DocumentFile): DocumentFile? {
-        val filename = getFilename(sourceFile)
-        if (destinationDir.uri.scheme == "file") {
-            val dirPath = destinationDir.uri.path ?: return null
-            val destFile = File(dirPath, filename)
-            FileOutputStream(destFile, false).use { os ->
-                sourceFile.inputStream().use { it.copyTo(os) }
-            }
-            return DocumentFile.fromFile(destFile)
-        }
-        val destinationFile = destinationDir.createFile("application/zip", filename) ?: return null
-        destinationFile.outputStream().use { os ->
-            sourceFile.inputStream().use { it.copyTo(os) }
-        }
-        return destinationFile
-    }
-
     fun isRootTreeUri(uri: Uri): Boolean {
         val paths = uri.pathSegments
         return paths.size == 2 && PATH_TREE == paths[0]
@@ -638,7 +621,8 @@ object FileUtil {
         if (scheme == "file") {
             FileOutputStream(File(requireNotNull(path) { "Missing path in file URI: $this" }), false)
         } else {
-            CitraApplication.appContext.contentResolver.openOutputStream(this)!!
+            CitraApplication.appContext.contentResolver.openOutputStream(this)
+                ?: throw IOException("Document provider returned no output stream")
         }
 
     fun Uri.asDocumentFile(): DocumentFile? =

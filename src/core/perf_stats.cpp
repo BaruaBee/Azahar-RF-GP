@@ -392,10 +392,8 @@ void FrameLimiter::DoFrameLimiting(microseconds current_system_time_us) {
                             ? std::min(cpu_time - previous_cpu_time, last_interval_work)
                             : microseconds::zero();
     previous_cpu_time = cpu_time;
-    double sleep_scale =
-        Settings::GetFrameLimit() / 100.0 * pacing_scale.load(std::memory_order_relaxed);
-
-    if (Settings::GetFrameLimit() == 0) {
+    const double limit = Settings::GetFrameLimit();
+    if (limit == 0) {
         auto_frame_delay.Reset();
         frame_limiting_delta_err = {};
         MeasureSpeed(now, current_system_time_us, false, 0.0);
@@ -404,6 +402,7 @@ void FrameLimiter::DoFrameLimiting(microseconds current_system_time_us) {
         return;
     }
 
+    const double sleep_scale = limit / 100.0 * pacing_scale.load(std::memory_order_relaxed);
     // Max lag caused by slow frames. Shouldn't be more than the length of a frame at the current
     // speed percent or it will clamp too much and prevent this from properly limiting to that
     // percent. High values means it'll take longer after a slow frame to recover and start limiting

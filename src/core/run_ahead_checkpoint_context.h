@@ -5,6 +5,7 @@
 #pragma once
 
 #include <memory>
+#include <utility>
 #include <unordered_map>
 #include <vector>
 #include "common/common_types.h"
@@ -37,20 +38,21 @@ public:
     RunAheadCheckpointContext(const RunAheadCheckpointContext&) = delete;
     RunAheadCheckpointContext& operator=(const RunAheadCheckpointContext&) = delete;
 
+    using Readers = std::vector<std::shared_ptr<FileSys::RomFSReader>>;
+
     /// RAII guard activating this context on the calling thread for the duration of a
     /// Run-Ahead checkpoint save or restore.
     class Scope {
     public:
-        Scope(RunAheadCheckpointContext& ctx, Memory::MemorySystem* memory) noexcept
-            : prev_context(current_context), prev_memory(ctx.active_memory) {
-            ctx.active_memory = memory;
+        Scope(RunAheadCheckpointContext& ctx, Memory::MemorySystem* memory, Readers& readers) noexcept
+            : prev_context(current_context), prev_memory(std::exchange(ctx.active_memory, memory)),
+              prev_readers(std::exchange(ctx.active_readers, &readers)) {
             current_context = &ctx;
         }
 
         ~Scope() {
-            if (current_context != nullptr) {
-                current_context->active_memory = prev_memory;
-            }
+            current_context->active_memory = prev_memory;
+            current_context->active_readers = prev_readers;
             current_context = prev_context;
         }
 
@@ -60,6 +62,7 @@ public:
     private:
         RunAheadCheckpointContext* prev_context;
         Memory::MemorySystem* prev_memory;
+        Readers* prev_readers;
     };
 
     /// Returns the active checkpoint context on the calling thread, or nullptr outside Run-Ahead
@@ -83,24 +86,21 @@ public:
     [[nodiscard]] std::shared_ptr<FileSys::RomFSReader> LookupRomFSReader(u32 id) const;
 
     /// Allocates a session-unique preservation ID for an open DiskFile.
-    u32 AllocateDiskFileId();
-    void StashDiskFile(u32 id, std::unique_ptr<FileUtil::IOFile> io_file);
-    [[nodiscard]] std::unique_ptr<FileUtil::IOFile> TakeDiskFile(u32 id);
+    u64 AllocateDiskFileId();
+    void StashDiskFile(u64 id, std::unique_ptr<FileUtil::IOFile> io_file);
+    [[nodiscard]] std::unique_ptr<FileUtil::IOFile> TakeDiskFile(u64 id);
 
-    /// Drops any stashed DiskFiles without resetting IDs (safe across transient disengages).
-    void ClearStashedDiskFiles();
-
-    /// Releases all preserved RomFS readers and DiskFiles and resets IDs (call on Shutdown or
-    /// when Run-Ahead is disabled with no active checkpoints).
+    /// Drop preserved resources, but not the counter. Open DiskFiles survive live toggles.
     void Reset();
 
 private:
     static inline thread_local RunAheadCheckpointContext* current_context = nullptr;
 
     Memory::MemorySystem* active_memory = nullptr;
-    std::vector<std::shared_ptr<FileSys::RomFSReader>> preserved_romfs_readers;
-    std::unordered_map<u32, std::unique_ptr<FileUtil::IOFile>> preserved_disk_files;
-    u32 next_disk_file_preserve_id = 1;
+    // Reader IDs are local to a checkpoint. DiskFile IDs instead survive ring rotation.
+    Readers* active_readers = nullptr;
+    std::unordered_map<u64, std::unique_ptr<FileUtil::IOFile>> preserved_disk_files;
+    u64 next_disk_file_preserve_id = 1;
 };
 
 } // namespace Core

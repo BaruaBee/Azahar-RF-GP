@@ -146,18 +146,18 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
 
     private val gamepad get() = (context as? EmulationActivity)?.gamepadEventHandler
 
-    private fun sendButton(id: Int, status: Int, direct: Boolean) {
+    private fun sendButton(id: Int, status: Int, pointerId: Int?) {
         val pressed = status == NativeLibrary.ButtonState.PRESSED
-        if (gamepad?.handleTouchButton(id, pressed, direct) != true) {
+        if (gamepad?.handleTouchButton(id, pressed, pointerId) != true) {
             NativeLibrary.onGamePadEvent(NativeLibrary.TOUCHSCREEN_DEVICE, id, status)
         }
     }
 
-    private fun sendDpad(dpad: InputOverlayDrawableDpad, direct: Boolean) {
-        sendButton(dpad.upId, dpad.upStatus, direct)
-        sendButton(dpad.downId, dpad.downStatus, direct)
-        sendButton(dpad.leftId, dpad.leftStatus, direct)
-        sendButton(dpad.rightId, dpad.rightStatus, direct)
+    private fun sendDpad(dpad: InputOverlayDrawableDpad, pointerId: Int?) {
+        sendButton(dpad.upId, dpad.upStatus, pointerId)
+        sendButton(dpad.downId, dpad.downStatus, pointerId)
+        sendButton(dpad.leftId, dpad.leftStatus, pointerId)
+        sendButton(dpad.rightId, dpad.rightStatus, pointerId)
     }
 
     private fun sendStick(stick: InputOverlayDrawableJoystick) {
@@ -175,12 +175,12 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
             button.release()
             if (!pressed) continue
             if (button.id == Hotkey.COMBO_BUTTON.button) ComboHelper.comboActivate(button.status)
-            sendButton(button.id, button.status, false)
+            sendButton(button.id, button.status, null)
         }
         for (dpad in overlayDpads) {
             if (dpad.trackId == -1) continue
             dpad.release()
-            sendDpad(dpad, false)
+            sendDpad(dpad, null)
         }
         for (stick in overlayJoysticks) {
             if (stick.trackId == -1) continue
@@ -313,7 +313,7 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
                         ComboHelper.comboActivate(button.status)
                     }
 
-                    sendButton(button.id, button.status, isActionDown)
+                    sendButton(button.id, button.status, if (isActionDown) pointerId else null)
 
                     shouldUpdateView = true
                 }
@@ -333,7 +333,7 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
                     }
                     anyOverlayStateChanged = true
 
-                    sendDpad(dpad, isActionDown)
+                    sendDpad(dpad, if (isActionDown) pointerId else null)
 
                     shouldUpdateView = true
                 }

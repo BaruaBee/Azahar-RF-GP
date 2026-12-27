@@ -59,14 +59,10 @@ bool Swapchain::IsOutputOutdated() {
     const u32 percent = WantedOutputPercent();
     const u32 native = AppliedNative(native_scale.load(std::memory_order_relaxed), percent);
     const bool changed = std::exchange(configured_percent, percent) != percent;
-    return output_policy.Recreate(applied_native, native, changed,
-                                  active_mode, PreferredMode());
-#else
-    return false;
+    if (output_policy.Recreate(applied_native, native, changed, active_mode, PreferredMode())) {
+        return true;
+    }
 #endif
-}
-
-bool Swapchain::IsPresentModeOutdated() const {
     return Settings::IsLowLatencyPacingEnabled() != applied_low_latency;
 }
 
@@ -348,6 +344,7 @@ void Swapchain::SetPresentMode() {
     has_immediate = std::find(modes.begin(), modes.end(), vk::PresentModeKHR::eImmediate) != modes.end();
     has_mailbox = std::find(modes.begin(), modes.end(), vk::PresentModeKHR::eMailbox) != modes.end();
     active_mode = PreferredMode();
+    applied_low_latency = Settings::IsLowLatencyPacingEnabled();
     switch (active_mode) {
     case OutputPolicy::Mode::Fifo:
         present_mode = vk::PresentModeKHR::eFifo;
@@ -384,7 +381,6 @@ void Swapchain::SetSurfaceProperties() {
 
     // Select number of images in swap chain, we prefer one buffer in the background to work on
     image_count = capabilities.minImageCount + 1;
-    applied_low_latency = Settings::IsLowLatencyPacingEnabled();
     if (IsFifo() && instance.IsDisplayTimingSupported() && !applied_low_latency) {
         // Images are queued ahead of the refresh they are meant for: room for one more
         image_count++;

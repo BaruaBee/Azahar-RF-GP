@@ -628,7 +628,7 @@ bool TextureRuntime::HadCostlySwaps(PAddr addr, u32 width, u32 height) const {
 
 void TextureRuntime::NoteRead(const Surface& surface, const Common::Rectangle<u32>* within,
                               const char* by) {
-    if (surface.type != VideoCore::SurfaceType::DepthStencil) {
+    if (!(surface.Aspect() & vk::ImageAspectFlagBits::eDepth)) {
         return;
     }
     if (!within) {
@@ -653,8 +653,7 @@ bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
 
     if (!source.traits.needs_conversion && !dest.traits.needs_conversion &&
         source.type == dest.type) {
-        CopyTextures(source, dest, copy);
-        return true;
+        return CopyTextures(source, dest, copy);
     }
 
     if (src_format == PixelFormat::D24S8 && dst_format == PixelFormat::RGBA8) {
@@ -933,7 +932,7 @@ void RecordCopies(Scheduler& scheduler, const RecordParams& params,
 
 bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
                                   std::span<const VideoCore::TextureCopy> copies) {
-    if (source.type == VideoCore::SurfaceType::DepthStencil) {
+    if (source.Aspect() & vk::ImageAspectFlagBits::eDepth) {
         // (Each copy says what it reads: depth that was left unstored elsewhere is not read)
         for (const VideoCore::TextureCopy& copy : copies) {
             const Common::Rectangle<u32> read{
@@ -963,9 +962,13 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
             return copy.src_level == 0 && copy.dst_level == 0 && copy.src_layer == 0 &&
                    copy.dst_layer == 0;
         });
-        if (into && level_zero && IsOneToOne(into->blit) &&
-            into->src_serial != dest.SerialIfAny() && dest.sample_count == 1 &&
-            dest.Aspect() == vk::ImageAspectFlagBits::eColor && dest.traits.blit_support) {
+        // A reinterpretation copies bits. Replacing it with a format-converting blit
+        // would instead preserve channel values.
+        if (into && level_zero && into->src_format == source.traits.native &&
+            source.traits.native == dest.traits.native && IsOneToOne(into->blit) &&
+            into->src_serial != dest.SerialIfAny() &&
+            dest.sample_count == 1 && dest.Aspect() == vk::ImageAspectFlagBits::eColor &&
+            dest.traits.blit_support) {
             // (a copy of it: the list may change below)
             const PendingBlit from = *into;
             dest.NoteAllWritten();
@@ -1370,7 +1373,8 @@ std::optional<TextureRuntime::ShownSource> TextureRuntime::ShownThroughBlit(
         return std::nullopt;
     }
     const PendingBlit* const into = FindBlitInto(surface.SerialIfAny());
-    if (!into || !into->src_view || !IsOneToOne(into->blit)) {
+    if (!into || !into->src_view || into->src_format != surface.traits.native ||
+        !IsOneToOne(into->blit)) {
         return std::nullopt;
     }
     return ShownSource{
@@ -2003,7 +2007,10 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
         // The source waits for a blit itself: this one reads where that one reads
         bool through = false;
         if (const PendingBlit* into = FindBlitInto(source.SerialIfAny())) {
-            if (IsOneToOne(into->blit) && into->src_serial != entry.dst_serial) {
+            // Equal dimensions alone do not make a conversion lossless. A round trip
+            // through RGB565, for example, must lose alpha and quantize the colour.
+            if (into->src_format == source.traits.native && IsOneToOne(into->blit) &&
+                into->src_serial != entry.dst_serial) {
                 entry.src_serial = into->src_serial;
                 entry.src_image = into->src_image;
                 entry.src_access = into->src_access;
@@ -2293,6 +2300,14 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
         (traits.aspect & vk::ImageAspectFlagBits::eColor) != vk::ImageAspectFlags{};
     if (is_color && !keeps_etc_blocks) {
         usage |= vk::ImageUsageFlagBits::eColorAttachment;
+        // Avoid remaking both images when a recently read colour target is recreated.
+        if (runtime.input_attachments.Wants(
+                runtime.InputKey(params),
+                levels == 1 && sample_count == 1 &&
+                    texture_type == VideoCore::TextureType::Texture2D && !is_mutable &&
+                    !is_written_as_storage)) {
+            usage |= vk::ImageUsageFlagBits::eInputAttachment;
+        }
     }
     if ((is_mutable || is_written_as_storage) && traits.storage_support) {
         usage |= vk::ImageUsageFlagBits::eStorage;

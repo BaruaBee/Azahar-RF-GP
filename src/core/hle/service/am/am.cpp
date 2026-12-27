@@ -21,9 +21,11 @@
 #include "common/alignment.h"
 #include "common/archives.h"
 #include "common/common_paths.h"
+#include "common/external_content.h"
 #include "common/file_derived.h"
 #include "common/file_util.h"
 #include "common/hacks/hack_manager.h"
+#include "common/hash.h"
 #include "common/logging/log.h"
 #include "common/string_util.h"
 #include "common/tar_file.h"
@@ -50,6 +52,7 @@
 #include "core/hle/service/am/trust_chain.h"
 #include "core/hle/service/fs/archive.h"
 #include "core/hle/service/fs/fs_user.h"
+#include "core/hle/service/system_save.h"
 #include "core/hw/aes/key.h"
 #include "core/hw/rsa/rsa.h"
 #include "core/hw/unique_data.h"
@@ -2057,6 +2060,18 @@ bool BundleCIAHandler::RegisterExternal(const std::string& filename, u64 program
         (category == TID_HIGH_UPDATE && header.program_id != program_id && header.program_id != tid)) {
         return false;
     }
+    // Subfiles retain byte offsets. Include layout and the actually present
+    // records, since partial DLC can share a title version and TMD.
+    u64 identity = Common::HashCombine(tid, tmd.GetTitleVersion(), cia.GetContentOffset());
+    for (std::size_t i = 0; i < tmd.GetContentCount(); ++i) {
+        if (const auto size = cia.GetContentSize(i)) {
+            identity = Common::HashCombine(identity, tmd.GetContentIndex(i), size,
+                                           Common::ComputeStructHash64(tmd.GetContentHashByIndex(i)));
+        }
+    }
+    const auto role = category == TID_HIGH_UPDATE ? FileUtil::ContentRole::Update
+                                                  : FileUtil::ContentRole::Dlc;
+    FileUtil::SetExternalContent(role, filename, identity ? identity : 1);
     LOG_INFO(Service_AM, "Mounted external CIA {:016X} v{} ({} records)", tid,
              tmd.GetTitleVersion(), tmd.GetContentCount());
     if (existing == cia_containers.end()) {
@@ -2650,6 +2665,13 @@ std::string GetTitleMetadataPath(Service::FS::MediaType media_type, u64 tid, boo
     return content_path + fmt::format("{:08x}.tmd", (update ? update_id : base_id));
 }
 
+// Installation walks the packed TMD table. Guest FS and AM requests carry
+// logical content indices, which may have gaps in installed DLC.
+enum class ContentReference { Position, Index };
+
+static std::string ResolveContentPath(FS::MediaType media_type, u64 tid, std::size_t index,
+                                      bool update, ContentReference reference);
+
 bool TitleContentExists(Service::FS::MediaType media_type, u64 tid, std::size_t index,
                         bool update) {
     // External titles have already been checked against installed titles at boot.
@@ -2658,7 +2680,7 @@ bool TitleContentExists(Service::FS::MediaType media_type, u64 tid, std::size_t 
     if (am && !update && am->GetBundleCIAHandler()->IsExternal(tid, media_type)) {
         return am->GetBundleCIAHandler()->HasContent(tid, media_type, index);
     }
-    if (FileUtil::Exists(GetTitleContentPath(media_type, tid, index, update))) {
+    if (FileUtil::Exists(ResolveContentPath(media_type, tid, index, update, ContentReference::Index))) {
         return true;
     }
 
@@ -2671,7 +2693,7 @@ std::unique_ptr<FileUtil::IOFileBase> GetTitleContent(Service::FS::MediaType med
     if (am && !update && am->GetBundleCIAHandler()->IsExternal(tid, media_type)) {
         return am->GetBundleCIAHandler()->OpenContentFile(tid, media_type, index);
     }
-    std::string path = GetTitleContentPath(media_type, tid, index, update);
+    const auto path = ResolveContentPath(media_type, tid, index, update, ContentReference::Index);
     if (FileUtil::Exists(path)) {
         return std::make_unique<FileUtil::IOFile>(path, "rb");
     }
@@ -2685,7 +2707,11 @@ std::unique_ptr<FileUtil::IOFileBase> GetTitleContent(Service::FS::MediaType med
 
 std::string GetTitleContentPath(Service::FS::MediaType media_type, u64 tid, std::size_t index,
                                 bool update) {
+    return ResolveContentPath(media_type, tid, index, update, ContentReference::Position);
+}
 
+static std::string ResolveContentPath(FS::MediaType media_type, u64 tid, std::size_t index,
+                                      bool update, ContentReference reference) {
     if (media_type == Service::FS::MediaType::GameCard) {
         // TODO(B3N30): check if TID matches
         auto fs_user =
@@ -2706,13 +2732,18 @@ std::string GetTitleContentPath(Service::FS::MediaType media_type, u64 tid, std:
     u32 content_id = 0;
     FileSys::TitleMetadata tmd;
     if (tmd.Load(tmd_path) == Loader::ResultStatus::Success) {
-        if (index < tmd.GetContentCount()) {
-            content_id = tmd.GetContentIDByIndex(index);
-        } else {
+        if (reference == ContentReference::Index) {
+            const auto pos = ContentPosition(tmd, index);
+            if (!pos) {
+                return {};
+            }
+            index = *pos;
+        } else if (index >= tmd.GetContentCount()) {
             LOG_ERROR(Service_AM, "Attempted to get path for non-existent content index {:04x}.",
                       index);
             return "";
         }
+        content_id = tmd.GetContentIDByIndex(index);
 
         // TODO(shinyquagsire23): how does DLC actually get this folder on hardware?
         // For now, check if the second (index 1) content has the optional flag set, for most
@@ -2808,14 +2839,12 @@ void Module::ScanForTicketsImpl() {
         }
     }
 
-    // Scan the bundle if it exists
-    auto am = GetModule(Core::Global<Core::System>());
-    if (am) {
-        auto& bundle_handler = am->GetBundleCIAHandler();
-        auto list = bundle_handler->List();
+    // A scan must not acquire the last reference to its own module.
+    if (bundle_cia_handler && !stop_scan_flag) {
+        auto list = bundle_cia_handler->List();
         for (auto& e : list) {
             if (am_ticket_list.find(e.first) == am_ticket_list.end()) {
-                auto ticket = bundle_handler->GetTicket(e.first);
+                auto ticket = bundle_cia_handler->GetTicket(e.first);
                 am_ticket_list.insert(std::make_pair(e.first, ticket->GetTicketID()));
             }
         }
@@ -2889,11 +2918,10 @@ void Module::ScanForTitlesImpl(Service::FS::MediaType media_type) {
             }
         }
 
-        // Scan the bundle if it exists
-        auto am = GetModule(Core::Global<Core::System>());
-        if (am) {
-            auto& bundle_handler = am->GetBundleCIAHandler();
-            auto list = bundle_handler->List();
+        // Stay with the module that started this scan. A global lookup could
+        // acquire a different session or drop the last module ref on this worker.
+        if (bundle_cia_handler && !stop_scan_flag) {
+            auto list = bundle_cia_handler->List();
             for (auto& e : list) {
                 if (e.second == media_type &&
                     std::find(am_title_list[static_cast<u32>(media_type)].begin(),
@@ -3385,6 +3413,12 @@ void Module::Interface::DeleteContents(Kernel::HLERequestContext& ctx) {
         content_dir += "00000000/";
     }
 
+    // Rollback cannot undo deleted files or the mounted bundle's deletion mask.
+    if (content_count && DeferSystemSaveWrite(am->system)) {
+        rb.Push(ResultSuccess);
+        rb.PushMappedBuffer(content_indices_in);
+        return;
+    }
     std::scoped_lock lock(am->am_lists_mutex);
     auto& bundle_handler = am->GetBundleCIAHandler();
     const bool external = bundle_handler->IsExternal(title_id, media_type);
@@ -3798,6 +3832,10 @@ void Module::Interface::DeleteUserProgram(Kernel::HLERequestContext& ctx) {
         rb.Push(Result(ErrorDescription::NotFound, ErrorModule::AM, ErrorSummary::InvalidState,
                        ErrorLevel::Permanent));
         LOG_ERROR(Service_AM, "Title not found");
+        return;
+    }
+    if (DeferSystemSaveWrite(am->system)) {
+        rb.Push(ResultSuccess);
         return;
     }
     bool success = FileUtil::DeleteDirRecursively(path);
@@ -4313,6 +4351,10 @@ void Module::Interface::DeleteTicket(Kernel::HLERequestContext& ctx) {
                        ErrorLevel::Success));
         return;
     }
+    if (DeferSystemSaveWrite(am->system)) {
+        rb.Push(ResultSuccess);
+        return;
+    }
     bool found = false;
     for (auto it = range.first; it != range.second;) {
         auto path = GetTicketPath(title_id, it->second);
@@ -4642,9 +4684,23 @@ void Module::Interface::NeedsCleanup(Kernel::HLERequestContext& ctx) {
     rb.Push<bool>(needs_cleanup);
 }
 
+// Starting an import creates host-backed handles. Finishing or cancelling one
+// can close files, delete uncommitted content or start a worker that writes it.
+static bool DeferImport(Core::System& system, IPC::RequestParser& rp) {
+    if (!DeferSystemSaveWrite(system)) {
+        return false;
+    }
+    auto rb = rp.MakeBuilder(1, 0);
+    rb.Push(ResultSuccess);
+    return true;
+}
+
 void Module::Interface::DoCleanup(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
     const auto media_type = rp.Pop<u8>();
+    if (DeferImport(am->system, rp)) {
+        return;
+    }
 
     LOG_DEBUG(Service_AM, "(STUBBED) called, media_type={:#02x}", media_type);
 
@@ -4942,6 +4998,9 @@ ResultVal<T*> GetFileBackendFromSession(std::shared_ptr<Kernel::ClientSession> f
 void Module::Interface::BeginImportProgram(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
     auto media_type = static_cast<Service::FS::MediaType>(rp.Pop<u8>());
+    if (DeferImport(am->system, rp)) {
+        return;
+    }
 
     if (!IsInstallableMediaType(media_type)) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
@@ -4973,6 +5032,9 @@ void Module::Interface::BeginImportProgram(Kernel::HLERequestContext& ctx) {
 
 void Module::Interface::BeginImportProgramTemporarily(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
+    if (DeferImport(am->system, rp)) {
+        return;
+    }
 
     if (am->cia_installing) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
@@ -5007,6 +5069,9 @@ void Module::Interface::BeginImportProgramTemporarily(Kernel::HLERequestContext&
 void Module::Interface::CancelImportProgram(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
     const auto cia = rp.PopObject<Kernel::ClientSession>();
+    if (DeferImport(am->system, rp)) {
+        return;
+    }
 
     LOG_DEBUG(Service_AM, "");
 
@@ -5023,6 +5088,9 @@ void Module::Interface::CancelImportProgram(Kernel::HLERequestContext& ctx) {
 void Module::Interface::EndImportProgram(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
     const auto cia = rp.PopObject<Kernel::ClientSession>();
+    if (DeferImport(am->system, rp)) {
+        return;
+    }
 
     LOG_DEBUG(Service_AM, "");
 
@@ -5041,6 +5109,9 @@ void Module::Interface::EndImportProgram(Kernel::HLERequestContext& ctx) {
 void Module::Interface::EndImportProgramWithoutCommit(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
     const auto cia = rp.PopObject<Kernel::ClientSession>();
+    if (DeferImport(am->system, rp)) {
+        return;
+    }
 
     auto cia_file = GetFileBackendFromSession<CIAFile>(cia);
     if (cia_file.Succeeded()) {
@@ -5352,10 +5423,13 @@ void Module::Interface::DeleteProgram(Kernel::HLERequestContext& ctx) {
 
     LOG_INFO(Service_AM, "called, title={:016x}", title_id);
 
+    IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
+    if (DeferSystemSaveWrite(am->system)) {
+        rb.Push(ResultSuccess);
+        return;
+    }
     const auto result = UninstallProgram(media_type, title_id);
     am->ScanForAllTitles();
-
-    IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
     rb.Push(result);
 }
 
@@ -5443,6 +5517,9 @@ void Module::Interface::GetMetaDataFromCia(Kernel::HLERequestContext& ctx) {
 
 void Module::Interface::BeginImportTicket(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
+    if (DeferImport(am->system, rp)) {
+        return;
+    }
 
     LOG_DEBUG(Service_AM, "");
 
@@ -5458,6 +5535,9 @@ void Module::Interface::BeginImportTicket(Kernel::HLERequestContext& ctx) {
 void Module::Interface::EndImportTicket(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
     const auto ticket = rp.PopObject<Kernel::ClientSession>();
+    if (DeferImport(am->system, rp)) {
+        return;
+    }
 
     auto ticket_file = GetFileBackendFromSession<TicketFile>(ticket);
     if (ticket_file.Succeeded()) {
@@ -5506,6 +5586,9 @@ void Module::Interface::BeginImportTitle(Kernel::HLERequestContext& ctx) {
     const auto media_type = static_cast<FS::MediaType>(rp.Pop<u8>());
     const u64 title_id = rp.Pop<u64>();
     [[maybe_unused]] const u8 database = rp.Pop<u8>();
+    if (DeferImport(am->system, rp)) {
+        return;
+    }
 
     LOG_DEBUG(Service_AM, "title_id={:016X} media_type={:016X}", title_id, media_type);
 
@@ -5613,6 +5696,9 @@ void Module::Interface::ResumeImportTitle(Kernel::HLERequestContext& ctx) {
 
 void Module::Interface::CancelImportTitle(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
+    if (DeferImport(am->system, rp)) {
+        return;
+    }
 
     if (!am->importing_title) {
         // Not importing a title
@@ -5634,6 +5720,9 @@ void Module::Interface::CancelImportTitle(Kernel::HLERequestContext& ctx) {
 
 void Module::Interface::EndImportTitle(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
+    if (DeferImport(am->system, rp)) {
+        return;
+    }
 
     LOG_DEBUG(Service_AM, "");
 
@@ -5685,6 +5774,9 @@ void Module::Interface::EndImportTmd(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
     const bool create_context = rp.Pop<bool>();
     const auto tmd = rp.PopObject<Kernel::ClientSession>();
+    if (DeferImport(am->system, rp)) {
+        return;
+    }
 
     LOG_DEBUG(Service_AM, "");
 
@@ -6040,6 +6132,10 @@ void Module::Interface::CancelImportContent(Kernel::HLERequestContext& ctx) {
         return;
     }
 
+    if (DeferSystemSaveWrite(am->system)) {
+        rb.Push(ResultSuccess);
+        return;
+    }
     if (auto context = content_file.Unwrap()->GetImportContext()) {
         context->state = ImportTitleContextState::DELETING;
     }
@@ -6067,6 +6163,10 @@ void Module::Interface::EndImportContent(Kernel::HLERequestContext& ctx) {
         return;
     }
 
+    if (DeferSystemSaveWrite(am->system)) {
+        rb.Push(ResultSuccess);
+        return;
+    }
     auto& cia_file = am->importing_title->cia_file;
     if (cia_file.SignatureChecksEnabed()) {
         const Result verify_result = cia_file.VerifyContent(content_file.Unwrap()->GetIndex());
@@ -6243,7 +6343,7 @@ void Module::Interface::ImportCertificates(Kernel::HLERequestContext& ctx) {
     LOG_DEBUG(Service_AM, "sizes={:#x} {:#x} {:#x} {:#x}", sizes[0], sizes[1], sizes[2], sizes[3]);
 
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 8);
-    rb.Push(Service::AM::ImportCertificates(data));
+    rb.Push(DeferSystemSaveWrite(am->system) ? ResultSuccess : Service::AM::ImportCertificates(data));
     for (auto* buffer : buffers) {
         rb.PushMappedBuffer(*buffer);
     }
@@ -6259,7 +6359,7 @@ void Module::Interface::ImportCertificate(Kernel::HLERequestContext& ctx) {
     LOG_DEBUG(Service_AM, "size={:#x}", size);
 
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 2);
-    rb.Push(Service::AM::ImportCertificates(data));
+    rb.Push(DeferSystemSaveWrite(am->system) ? ResultSuccess : Service::AM::ImportCertificates(data));
     rb.PushMappedBuffer(buffer);
 }
 
@@ -6292,6 +6392,10 @@ void Module::Interface::DeleteTicketId(Kernel::HLERequestContext& ctx) {
     auto path = GetTicketPath(title_id, ticket_id);
     bool found = false;
     if (FileUtil::Exists(path)) {
+        if (DeferSystemSaveWrite(am->system)) {
+            rb.Push(ResultSuccess);
+            return;
+        }
         FileUtil::Delete(path);
         am->am_ticket_list.erase(it);
         found = true;
@@ -6753,6 +6857,11 @@ Module::Module(Core::System& _system, Service::DeserializeTag) : system(_system)
 
 Module::~Module() {
     stop_scan_flag = true;
+    // Drop the last async futures before the lists, mutex and bundle they use.
+    // A deferred task has not started and can simply be discarded.
+    scan_tickets_future = {};
+    scan_titles_future = {};
+    scan_all_future = {};
 }
 
 void Module::CopyTitleCachesFrom(Module& other) {

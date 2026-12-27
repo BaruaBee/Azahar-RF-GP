@@ -580,7 +580,7 @@ static void ApplyQueuedSettings(Core::System& system) {
     if (parsed) {
         {
             std::scoped_lock lock{surface_mutex};
-            parsed->ReadValues();
+            parsed->ReadValues(true);
             pending_portrait = AndroidUtils::IsPortraitMode();
             PublishWindowChanges();
         }
@@ -589,7 +589,7 @@ static void ApplyQueuedSettings(Core::System& system) {
     }
     if (latency) {
         std::scoped_lock lock{AndroidSession::config_mutex};
-        Settings::values.latency_mode = latency->mode;
+        Config::ApplyLatencyMode(latency->mode, true);
         Settings::values.run_ahead_frames = latency->frames;
     }
     // A slider change newer than a paused layout reload wins. A preview
@@ -603,7 +603,7 @@ static void ApplyQueuedSettings(Core::System& system) {
 }
 
 static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchControl::Ticket ticket,
-                                           int startup_slot, jint& diagnostic,
+                                           int startup_slot, u64 expected_state, jint& diagnostic,
                                            std::vector<std::string> external_content) {
     Common::Checked::SetRole(Common::Checked::Role::Emulation);
     // Citra core only supports a single running instance
@@ -828,7 +828,8 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
     // Activate also enables controller events. Reserve the startup load before
     // enabling state shortcuts, including quicksave targeting the same slot.
     if (startup_slot >= 0 &&
-        !system.SendSignal(Core::System::Signal::Load, static_cast<u32>(startup_slot))) {
+        !system.SendSignal(Core::System::Signal::Load, static_cast<u32>(startup_slot),
+                           expected_state)) {
         LOG_ERROR(Frontend, "Cannot queue startup load for slot {}", startup_slot);
         return Core::System::ResultStatus::ErrorSavestate;
     }
@@ -845,76 +846,83 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath, LaunchCo
 
     // Accepted saves may race Pause or Stop. Finish the existing request on the
     // emulation thread before sleeping or tearing down its guest.
+    bool suspended = false;
     while (!stop_run || system.HasPendingSave()) {
-        if (!pause_emulation || system.HasPendingSave()) {
-            // Apply service and renderer changes on the owning thread. Never
-            // let a pending UI reload touch objects being replaced by Shutdown.
-            if (settings_requested.load(std::memory_order_relaxed) && !stop_run &&
-                settings_requested.exchange(false, std::memory_order_acquire)) {
-                ApplyQueuedSettings(system);
-            }
-            const auto result = system.RunLoop();
-            // Preserve the failure even if Stop arrived during restore. Only UI delivery
-            // is cancelled. An ordinary stop never creates a crash report.
-            if (result == Core::System::ResultStatus::ErrorCoreExceptionRaised) [[unlikely]] {
-                diagnostic = system.GetStatusDetails() == "SaveFix1:restore_failed" ? 1101 : 1102;
-            }
-            if (stop_run) {
-                if (result == Core::System::ResultStatus::ErrorSavestate && system.SaveFailed()) {
-                    diagnostic = 1103; // Nonfatal notification, including after Activity teardown.
-                    return result;
-                }
-                if (result == Core::System::ResultStatus::Success && system.HasPendingSave()) {
-                    continue;
-                }
-                break;
-            }
-            if (GpuFault::Failed()) [[unlikely]] {
-                LOG_ERROR(Frontend, "[Compat1] Ending graphics session title={:016X}", program_id);
-                return Core::System::ResultStatus::ShutdownRequested;
-            }
-            if (result == Core::System::ResultStatus::Success) {
-                continue;
-            }
-            if (result == Core::System::ResultStatus::ShutdownRequested) {
-                return result; // This also exits the emulation activity
-            } else {
-                auto handler = InputManager::NDKMotionHandler();
-                if (handler) {
-                    handler->DisableSensors();
-                }
-                if (!HandleCoreError(ticket, result, system.GetStatusDetails()) ||
-                    result == Core::System::ResultStatus::ErrorCoreExceptionRaised) {
-                    if (stop_run && result == Core::System::ResultStatus::ErrorSavestate &&
-                        system.SaveFailed()) {
-                        diagnostic = 1103;
-                        return result;
-                    }
-                    // Frontend requests us to abort, return a shutdown request.
-                    return Core::System::ResultStatus::ShutdownRequested;
-                }
-                handler = InputManager::NDKMotionHandler();
-                if (handler) {
-                    handler->EnableSensors();
-                }
-            }
-        } else {
+        const bool paused = pause_emulation.load();
+        if (paused && !suspended) {
             system.DSP().SetOutputPaused(true);
             if (auto handler = InputManager::NDKMotionHandler()) {
                 handler->DisableSensors();
             }
             SetPlayTimeRunning(program_id, false);
+            suspended = true;
+        } else if (!paused && suspended && !stop_run) {
+            window->PollEvents();
+            if (auto handler = InputManager::NDKMotionHandler()) {
+                handler->EnableSensors();
+            }
+            SetPlayTimeRunning(program_id, true);
+            system.StartPerfInterval();
+            system.DSP().SetOutputPaused(false);
+            suspended = false;
+        }
+        if (paused && !system.HasPendingSave()) {
             std::unique_lock pause_lock{paused_mutex};
-            running_cv.wait(pause_lock, [] { return !pause_emulation || stop_run; });
-            pause_lock.unlock();
-            if (!stop_run) {
-                window->PollEvents();
-                if (auto handler = InputManager::NDKMotionHandler()) {
-                    handler->EnableSensors();
+            running_cv.wait(pause_lock, [&system] {
+                return !pause_emulation || stop_run || system.HasPendingSave();
+            });
+            continue;
+        }
+
+        // Apply service and renderer changes on the owning thread. Never
+        // let a pending UI reload touch objects being replaced by Shutdown.
+        if (!paused && settings_requested.load(std::memory_order_relaxed) && !stop_run &&
+            settings_requested.exchange(false, std::memory_order_acquire)) {
+            ApplyQueuedSettings(system);
+        }
+        const auto result = system.RunLoop(/*tight_loop=*/true, paused);
+        // Preserve the failure even if Stop arrived during restore. Only UI delivery
+        // is cancelled. An ordinary stop never creates a crash report.
+        if (result == Core::System::ResultStatus::ErrorCoreExceptionRaised) [[unlikely]] {
+            diagnostic = system.GetStatusDetails() == "SaveFix1:restore_failed" ? 1101 : 1102;
+        }
+        if (stop_run) {
+            if (result == Core::System::ResultStatus::ErrorSavestate && system.SaveFailed()) {
+                diagnostic = 1103; // Nonfatal notification, including after Activity teardown.
+                return result;
+            }
+            if (result == Core::System::ResultStatus::Success && system.HasPendingSave()) {
+                continue;
+            }
+            break;
+        }
+        if (GpuFault::Failed()) [[unlikely]] {
+            LOG_ERROR(Frontend, "[Compat1] Ending graphics session title={:016X}", program_id);
+            return Core::System::ResultStatus::ShutdownRequested;
+        }
+        if (result == Core::System::ResultStatus::Success) {
+            continue;
+        }
+        if (result == Core::System::ResultStatus::ShutdownRequested) {
+            return result; // This also exits the emulation activity
+        } else {
+            auto handler = InputManager::NDKMotionHandler();
+            if (handler) {
+                handler->DisableSensors();
+            }
+            if (!HandleCoreError(ticket, result, system.GetStatusDetails()) ||
+                result == Core::System::ResultStatus::ErrorCoreExceptionRaised) {
+                if (stop_run && result == Core::System::ResultStatus::ErrorSavestate &&
+                    system.SaveFailed()) {
+                    diagnostic = 1103;
+                    return result;
                 }
-                SetPlayTimeRunning(program_id, true);
-                system.StartPerfInterval();
-                system.DSP().SetOutputPaused(false);
+                // Frontend requests us to abort, return a shutdown request.
+                return Core::System::ResultStatus::ShutdownRequested;
+            }
+            handler = InputManager::NDKMotionHandler();
+            if (handler && !paused) {
+                handler->EnableSensors();
             }
         }
     }
@@ -1138,6 +1146,23 @@ jint Java_org_citra_citra_1emu_NativeLibrary_getScreenFilterStatus(JNIEnv*, jobj
         VideoCore::RendererBase::screen_filter_status.load(std::memory_order_relaxed));
 }
 
+void Java_org_citra_citra_1emu_NativeLibrary_setDisplayRefreshInfo([[maybe_unused]] JNIEnv* env,
+                                                                   [[maybe_unused]] jobject obj,
+                                                                   jfloat active_hz,
+                                                                   jfloat max_supported_hz) {
+#ifdef ENABLE_VULKAN
+    Vulkan::SetDisplayRefreshRates(active_hz, max_supported_hz, false);
+#endif
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_setSecondaryDisplayRefreshInfo(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj, jfloat active_hz,
+    jfloat max_supported_hz) {
+#ifdef ENABLE_VULKAN
+    Vulkan::SetDisplayRefreshRates(active_hz, max_supported_hz, true);
+#endif
+}
+
 void Java_org_citra_citra_1emu_NativeLibrary_setScreenUpscaling([[maybe_unused]] JNIEnv* env,
                                                                 [[maybe_unused]] jobject obj,
                                                                 jint upscaling, jint sharpness,
@@ -1158,6 +1183,11 @@ void Java_org_citra_citra_1emu_NativeLibrary_setScreenUpscaling([[maybe_unused]]
              supersampling != JNI_FALSE ? "on" : "off");
 }
 
+jint Java_org_citra_citra_1emu_NativeLibrary_getActiveLatencyMode(JNIEnv*, jobject) {
+    std::scoped_lock lock{AndroidSession::config_mutex};
+    return static_cast<jint>(Settings::values.latency_mode.GetValue());
+}
+
 void Java_org_citra_citra_1emu_NativeLibrary_setLatencySettings([[maybe_unused]] JNIEnv* env,
                                                                 [[maybe_unused]] jobject obj,
                                                                 jint latency_mode,
@@ -1175,7 +1205,7 @@ void Java_org_citra_citra_1emu_NativeLibrary_setLatencySettings([[maybe_unused]]
                                         clamped_run_ahead};
         settings_requested.store(true, std::memory_order_release);
     }
-    LOG_INFO(Frontend, "Latency mode set to {}, run-ahead frames set to {}", clamped_latency,
+    LOG_INFO(Frontend, "Latency preview requested mode={}, run-ahead frames={}", clamped_latency,
              clamped_run_ahead);
 }
 
@@ -1665,7 +1695,8 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_isShaderPresetSupported(
 }
 
 jint Java_org_citra_citra_1emu_NativeLibrary_run(JNIEnv* env, jobject, jstring j_path, jlong launch,
-                                                 jint startup_slot, jobjectArray j_content) {
+                                                 jint startup_slot, jlong expected_state,
+                                                 jobjectArray j_content) {
     const auto ticket = static_cast<LaunchControl::Ticket>(launch);
     // A launch request interrupts staging at the next checkpoint. A publication
     // already in progress finishes or rolls back before the loader opens a title.
@@ -1693,7 +1724,8 @@ jint Java_org_citra_citra_1emu_NativeLibrary_run(JNIEnv* env, jobject, jstring j
                     paths.push_back(GetJString(env, path_item));
                     env->DeleteLocalRef(path_item);
                 }
-                result = RunCitra(path, ticket, startup_slot, diagnostic, std::move(paths));
+                result = RunCitra(path, ticket, startup_slot, static_cast<u64>(expected_state),
+                                  diagnostic, std::move(paths));
             } catch (const LaunchCancelled&) {
                 result = Core::System::ResultStatus::Success;
             }
@@ -1985,15 +2017,24 @@ jlong Java_org_citra_citra_1emu_NativeLibrary_getStateGeneration(JNIEnv*, jobjec
     return static_cast<jlong>(Core::System::GetInstance().StateGeneration());
 }
 
-static bool RequestState(Core::System::Signal signal, jint slot, jlong expected, jlong generation) {
+static bool RequestState(Core::System::Signal signal, jint slot, jlong expected, jlong generation,
+                         bool manual_pause = false) {
     std::lock_guard lock(paused_mutex);
-    return state_requests_ready && !stop_run && !pause_emulation &&
-           Core::System::GetInstance().SendSignal(signal, slot, expected, generation);
+    if (!state_requests_ready || stop_run ||
+        (pause_emulation && !(manual_pause && signal == Core::System::Signal::Save))) {
+        return false;
+    }
+    const bool accepted =
+        Core::System::GetInstance().SendSignal(signal, slot, expected, generation, manual_pause);
+    if (accepted && pause_emulation) {
+        running_cv.notify_one();
+    }
+    return accepted;
 }
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_nativeSaveState(
-    JNIEnv*, jobject, jint slot, jlong expected, jlong generation) {
-    return RequestState(Core::System::Signal::Save, slot, expected, generation);
+    JNIEnv*, jobject, jint slot, jlong expected, jlong generation, jboolean manual_pause) {
+    return RequestState(Core::System::Signal::Save, slot, expected, generation, manual_pause);
 }
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_nativeLoadState(

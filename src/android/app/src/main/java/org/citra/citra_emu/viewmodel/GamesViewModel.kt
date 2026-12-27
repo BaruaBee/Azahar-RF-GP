@@ -38,62 +38,18 @@ class GamesViewModel : ViewModel() {
     init {
         _isReloading.value = true
         viewModelScope.launch {
-            val cachedGames = withContext(Dispatchers.IO) {
-                GameMetadataCache.loadInitialGames()
-            }
-            if (cachedGames.isNotEmpty() && _games.value.isEmpty()) {
-                GameHelper.cachedGameList = cachedGames.toMutableList()
-                setGames(cachedGames)
-            }
-            runReloadLoop(directoryChanged = false)
+            runReloadLoop(directoryChanged = false, loadCache = true)
         }
     }
 
-    fun setGames(games: List<Game>) {
-        val sortedList = games.sortedWith(
-            compareBy(
-                { it.title.lowercase(Locale.getDefault()) },
-                { it.path }
-            )
-        )
-        val filteredList = sortedList.filter {
-            if (it.isSystemTitle) {
-                it.isVisibleSystemTitle
-            } else {
-                true
-            }
+    private fun setGames(games: List<Game>) {
+        GameHelper.cachedGameList = games
+        val locale = Locale.getDefault()
+        val visible = games.filterTo(ArrayList(games.size)) {
+            !it.isSystemTitle || it.isVisibleSystemTitle
         }
-
-        if (!sameGameList(_games.value, filteredList)) {
-            _games.value = filteredList
-        }
-    }
-
-    private fun sameGameList(a: List<Game>, b: List<Game>): Boolean {
-        if (a.size != b.size) return false
-        for (i in a.indices) {
-            val x = a[i]
-            val y = b[i]
-            if (x.path != y.path ||
-                x.title != y.title ||
-                x.description != y.description ||
-                x.company != y.company ||
-                x.regions != y.regions ||
-                x.titleId != y.titleId ||
-                x.mediaType != y.mediaType ||
-                x.filename != y.filename ||
-                x.fileType != y.fileType ||
-                x.isCompressed != y.isCompressed ||
-                x.isInstalled != y.isInstalled ||
-                x.isSystemTitle != y.isSystemTitle ||
-                x.isVisibleSystemTitle != y.isVisibleSystemTitle ||
-                x.valid != y.valid ||
-                !x.icon.contentEquals(y.icon)
-            ) {
-                return false
-            }
-        }
-        return true
+        visible.sortWith(compareBy({ it.title.lowercase(locale) }, { it.path }))
+        _games.value = visible
     }
 
     fun setSearchedGames(games: List<Game>) {
@@ -112,12 +68,12 @@ class GamesViewModel : ViewModel() {
         _searchFocused.value = searchFocused
     }
 
-    // What to search has changed while it was being searched
-    private var reloadAgain = false
+    // Null means no pending scan. A regular refresh must not clear a directory change.
+    private var pendingReload: Boolean? = null
 
     fun reloadGames(directoryChanged: Boolean) {
         if (isReloading.value) {
-            reloadAgain = reloadAgain || directoryChanged
+            pendingReload = directoryChanged || pendingReload == true
             return
         }
         _isReloading.value = true
@@ -127,17 +83,26 @@ class GamesViewModel : ViewModel() {
         }
     }
 
-    private suspend fun runReloadLoop(directoryChanged: Boolean) {
+    private suspend fun runReloadLoop(directoryChanged: Boolean, loadCache: Boolean = false) {
         var swapData = directoryChanged
+        var preload = loadCache
         try {
             do {
-                reloadAgain = false
-                val scannedGames = withContext(Dispatchers.IO) {
-                    GameHelper.getGames()
+                pendingReload = null
+                withContext(Dispatchers.IO) {
+                    val cached = if (preload) GameMetadataCache.loadInitialGames() else emptyList()
+                    if (cached.isNotEmpty()) setGames(cached)
+                    val scanned = GameHelper.getGames()
+                    // Cache hits reuse the same instances. Avoid sorting the same snapshot twice.
+                    if (cached.isEmpty() || scanned.size != cached.size ||
+                        scanned.indices.any { scanned[it] !== cached[it] }
+                    ) {
+                        setGames(scanned)
+                    }
                 }
-                setGames(scannedGames)
-                swapData = swapData || reloadAgain
-            } while (reloadAgain)
+                preload = false
+                swapData = swapData || pendingReload == true
+            } while (pendingReload != null)
         } finally {
             _isReloading.value = false
         }

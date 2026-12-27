@@ -193,12 +193,6 @@ enum class IntSetting(
 
 // The following must match what is defined in src/common/settings.h
 
-enum class GraphicsAPI(val int: Int) {
-    SOFTWARE(0),
-    OPENGL(1),
-    VULKAN(2)
-}
-
 enum class TextureFilter(val int: Int) {
     NOFILTER(0),
     ANIME4K(1),

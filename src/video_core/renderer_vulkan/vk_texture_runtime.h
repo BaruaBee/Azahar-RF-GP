@@ -199,6 +199,12 @@ public:
     /// Destroys the retired images the GPU is done with. Called once a frame.
     void FreeRetired();
 
+    InputAttachmentPolicy input_attachments;
+    static InputAttachmentPolicy::Key InputKey(const VideoCore::SurfaceParams& params) {
+        return {params.addr, params.width, params.height, params.stride,
+                static_cast<unsigned>(params.pixel_format), params.is_tiled};
+    }
+
     /// What a surface's images are asked for beyond being drawn to and sampled: nothing, to be
     /// written as storage images in their own format (the output of a conversion done in a
     /// compute shader), or that and to be viewed as R32 (a shadow map)

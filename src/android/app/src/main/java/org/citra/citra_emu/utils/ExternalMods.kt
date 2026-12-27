@@ -153,26 +153,20 @@ object ExternalMods {
 
         val displayName = deriveDisplayName(picked, treeUri, gameId)
         val safeId = makeUniqueId(extRoot, displayName)
-        val destDir = extRoot.createDirectory(safeId)
+        val destDir = newDirectory(extRoot, safeId)
             ?: return ImportResult(error = context.getString(R.string.mods_external_storage_error))
 
-        val copiedOk = try {
-            copyDirectoryRecursive(context, sourceDir, destDir)
+        val imported = try {
+            copyDirectoryRecursive(context, sourceDir, destDir, root = true)
             writeTextFile(context, destDir, MOD_NAME_FILE, displayName)
-            true
+            checkNotNull(inspectModDir(context, destDir))
         } catch (e: Exception) {
             Log.error("[ExternalMods] Import failed: ${e.message}")
             destDir.delete()
-            false
-        }
-
-        if (!copiedOk) {
             return ImportResult(error = context.getString(R.string.mods_external_copy_failed))
         }
 
         refreshDocumentsTree()
-        val imported = inspectModDir(context, destDir)
-            ?: return ImportResult(error = context.getString(R.string.mods_external_copy_failed))
         return ImportResult(mod = imported)
     }
 
@@ -256,8 +250,8 @@ object ExternalMods {
             .replace(Regex("[^A-Za-z0-9._ -]"), "_")
             .replace('+', '_')
             .trim()
-            .ifEmpty { "mod" }
             .take(64)
+            .let { if (validChildName(it)) it else "mod" }
         if (extRoot.findFile(base) == null) return base
         var idx = 2
         while (extRoot.findFile("${base}_$idx") != null) {
@@ -266,13 +260,27 @@ object ExternalMods {
         return "${base}_$idx"
     }
 
-    private fun copyDirectoryRecursive(context: Context, src: DocumentFile, dst: DocumentFile) {
+    private fun validChildName(name: String) =
+        name.isNotBlank() && name != "." && name != ".." && '/' !in name && '\\' !in name
+
+    // RawDocumentFile.createDirectory may return an existing directory. Only a fresh
+    // destination belongs to this import and can safely be removed on failure.
+    private fun newDirectory(parent: DocumentFile, name: String): DocumentFile? {
+        if (parent.uri.scheme != "file") return parent.createDirectory(name)
+        val dir = File(parent.uri.path ?: return null, name)
+        return if (dir.mkdir()) DocumentFile.fromFile(dir) else null
+    }
+
+    private fun copyDirectoryRecursive(
+        context: Context, src: DocumentFile, dst: DocumentFile, root: Boolean = false
+    ) {
         for (child in src.listFiles()) {
-            val name = child.name ?: continue
+            val name = requireNotNull(child.name)
+            require(validChildName(name))
+            if (root && name == MOD_NAME_FILE && child.isFile) continue
             if (child.isDirectory) {
-                val subDst = dst.findFile(name)?.takeIf { it.isDirectory }
-                    ?: dst.createDirectory(name)
-                    ?: throw IllegalStateException("Cannot create directory $name")
+                val subDst = checkNotNull(newDirectory(dst, name))
+                check(subDst.name == name)
                 copyDirectoryRecursive(context, child, subDst)
             } else {
                 val created = createExactFile(dst, name)
@@ -290,30 +298,21 @@ object ExternalMods {
         if (parent.uri.scheme == "file") {
             val dirPath = parent.uri.path ?: return null
             val file = File(dirPath, name)
-            return try {
-                if (file.exists()) file.delete()
-                file.createNewFile()
-                DocumentFile.fromFile(file)
-            } catch (_: Exception) {
-                null
-            }
+            return if (file.createNewFile()) DocumentFile.fromFile(file) else null
         }
-        parent.findFile(name)?.delete()
         val mime = if (name.endsWith(".txt", ignoreCase = true)) {
             "text/plain"
         } else {
             "application/octet-stream"
         }
         val created = parent.createFile(mime, name) ?: return null
-        if (created.name != name) {
-            created.renameTo(name)
-        }
-        return created
+        if (created.name != name) created.renameTo(name)
+        return created.takeIf { it.name == name }
     }
 
     private fun writeTextFile(context: Context, parent: DocumentFile, name: String, content: String) {
-        val file = createExactFile(parent, name) ?: return
-        context.contentResolver.openOutputStream(file.uri, "wt")?.use { out ->
+        val file = checkNotNull(createExactFile(parent, name))
+        checkNotNull(context.contentResolver.openOutputStream(file.uri, "wt")).use { out ->
             out.write(content.toByteArray(Charsets.UTF_8))
         }
     }

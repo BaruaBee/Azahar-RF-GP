@@ -4,9 +4,6 @@
 
 #include <algorithm>
 #include <chrono>
-#ifdef __ANDROID__
-#include <unistd.h>
-#endif
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "video_core/renderer_vulkan/vk_image_memory.h"
@@ -53,11 +50,7 @@ ImageMemory::ImageMemory(const Instance& instance_, VkDeviceSize block_size_)
         return;
     }
 #ifdef __ANDROID__
-    const long pages = sysconf(_SC_PHYS_PAGES);
-    const long page_size = sysconf(_SC_PAGESIZE);
-    low_ram = pages > 0 && page_size > 0 && ImagePoolPolicy::LowRam(pages, page_size);
-    LOG_INFO(Render_Vulkan, "[Memory2] pages={} page_bytes={} idle_trim={}", pages, page_size,
-             low_ram);
+    low_ram = instance.GetMemoryBudget().tier == VulkanMemoryBudgetPolicy::Tier::Low;
 #endif
     usable = true;
     // The first block, while the game starts
@@ -138,6 +131,7 @@ void ImageMemory::TrimIdle(std::unique_lock<std::mutex>& lock) {
     if (spare == blocks.end()) {
         return;
     }
+    const auto min_range = MinFreeRange(block_size);
     VkDeviceSize largest{};
     for (auto it = blocks.begin(); it != blocks.end(); ++it) {
         if (it == spare) {
@@ -146,11 +140,11 @@ void ImageMemory::TrimIdle(std::unique_lock<std::mutex>& lock) {
         VmaDetailedStatistics stats{};
         vmaCalculateVirtualBlockStatistics(it->book, &stats);
         largest = std::max(largest, stats.unusedRangeSizeMax);
-        if (largest >= Thresholds::MIN_FREE_RANGE) {
+        if (largest >= min_range) {
             break;
         }
     }
-    if (!IdleBlock(spare->used, spare->empty_since, now, largest)) {
+    if (largest < min_range) {
         return;
     }
     const Block released = *spare;

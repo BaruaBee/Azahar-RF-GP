@@ -181,6 +181,7 @@ class GameAdapter(
         val pathUri = path.toUri()
         return try {
             when {
+                path.startsWith("!/") -> java.io.File(path.substring(1)).isFile
                 FileUtil.isNativePath(path) -> java.io.File(path).isFile
                 pathUri.scheme == "file" -> pathUri.path?.let { java.io.File(it).isFile } == true
                 pathUri.scheme == "content" -> {
@@ -579,13 +580,14 @@ class GameAdapter(
                 }
                 statePicker = StateCards(context, game.titleId, all).show(
                     onDismiss = { statePicker = null }
-                ) { _, request, _ ->
+                ) { _, request, state ->
+                    val token = state?.token ?: return@show false
                     if (!bottomSheetDialog.isShowing || !view.isAttachedToWindow) return@show false
                     preferences.edit()
                         .putLong(game.keyLastPlayedTime, System.currentTimeMillis())
                         .apply()
                     bottomSheetDialog.dismiss()
-                    val action = HomeNavigationDirections.actionGlobalEmulationActivity(game, request)
+                    val action = HomeNavigationDirections.actionGlobalEmulationActivity(game, request, token)
                     view.findNavController().navigate(action)
                     true
                 }
@@ -662,7 +664,7 @@ class GameAdapter(
 
                     CoroutineScope(Dispatchers.IO).launch {
                         val icon = Icon.createWithBitmap(iconBitmap)
-                        val shortcut = ShortcutInfo.Builder(context, shortcutName)
+                        val shortcut = ShortcutInfo.Builder(context, game.shortcutId(shortcutName))
                             .setShortLabel(shortcutName)
                             .setIcon(icon)
                             .setIntent(
@@ -843,9 +845,8 @@ class GameAdapter(
 
     private class DiffCallback : DiffUtil.ItemCallback<Game>() {
         override fun areItemsTheSame(oldItem: Game, newItem: Game): Boolean {
-            // The title is taken into account to support 3DSX, which all have the titleID 0.
-            // This only works now because we always return the English title, adjust if that changes.
-            return oldItem.titleId == newItem.titleId && oldItem.title == newItem.title
+            return oldItem.path == newItem.path && oldItem.isInstalled == newItem.isInstalled &&
+                oldItem.mediaType == newItem.mediaType
         }
 
         override fun areContentsTheSame(oldItem: Game, newItem: Game): Boolean = oldItem == newItem

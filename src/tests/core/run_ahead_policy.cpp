@@ -211,6 +211,12 @@ TEST_CASE("RunAheadRamDelta: dirty-page undo log commit, rollback, hot-set, and 
     delta.Reset();
     REQUIRE_FALSE(delta.IsTracking());
     REQUIRE(delta.HotPageCount() == 0);
+    delta.BeginSpeculation();
+    const auto saved = fcram[0];
+    delta.RecordWritePtr(fcram.data(), 1);
+    fcram[0] ^= 1;
+    delta.Rollback();
+    REQUIRE(fcram[0] == saved);
 }
 
 TEST_CASE("RunAheadPolicy: multi-frame depth clamping and live depth switching",

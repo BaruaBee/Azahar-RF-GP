@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import androidx.fragment.app.DialogFragment
+import androidx.lifecycle.ViewModelProvider
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.citra.citra_emu.R
 import org.citra.citra_emu.databinding.DialogCitraDirectoryBinding
@@ -18,6 +19,7 @@ import org.citra.citra_emu.utils.BuildUtil
 import org.citra.citra_emu.utils.CitraDirectoryHelper
 import org.citra.citra_emu.utils.PermissionsHandler
 import org.citra.citra_emu.utils.ciaText
+import org.citra.citra_emu.viewmodel.HomeViewModel
 
 class CitraDirectoryDialogFragment : DialogFragment() {
     private lateinit var binding: DialogCitraDirectoryBinding
@@ -29,7 +31,8 @@ class CitraDirectoryDialogFragment : DialogFragment() {
 
         binding.checkBox.isChecked = savedInstanceState?.getBoolean(MOVE_DATE_ENABLE) ?: false
         val oldPath = PermissionsHandler.citraDirectory
-        if (!PermissionsHandler.hasWriteAccess(requireActivity()) ||
+        if (requireArguments().getBoolean(LOST_PERMISSION) ||
+            !PermissionsHandler.hasWriteAccess(requireActivity()) ||
             oldPath.toString() == path.toString()
         ) {
             binding.checkBox.visibility = View.GONE
@@ -57,7 +60,9 @@ class CitraDirectoryDialogFragment : DialogFragment() {
                     .confirmDirectory(path, move)
             }
             .setNegativeButton(android.R.string.cancel) { _: DialogInterface?, _: Int ->
-                if (!PermissionsHandler.hasWriteAccess(requireContext())) {
+                if (requireArguments().getBoolean(LOST_PERMISSION)) {
+                    ViewModelProvider(requireActivity())[HomeViewModel::class.java].setPickingUserDir(false)
+                } else if (!PermissionsHandler.hasWriteAccess(requireContext())) {
                     PermissionsHandler.compatibleSelectDirectory(
                         (requireActivity() as MainActivity).openCitraDirectory
                     )

@@ -31,6 +31,7 @@ if ($LASTEXITCODE) { throw 'RF APK verification failed' }
 
 ```powershell
 $flags = @(
+  "-DGIT_TAG=$($cfg.releaseTag)",
   '-G', 'Ninja', '-S', $root, '-B', "$out/obj",
   "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake",
   '-DANDROID_ABI=arm64-v8a', '-DANDROID_PLATFORM=android-29',
@@ -70,7 +71,7 @@ $tools = "$env:ANDROID_HOME/build-tools/35.0.0"
 
 ### GP 签名分流
 
-正式版按 [baseline.json](baseline.json) 核对包名、证书 SHA-256 和版本码。每次发布都要保持同渠道证书不变，版本码高于该渠道上一正式版。普通版沿用历史 AOSP 公开 testkey，证书不能单独证明发布者身份。Solo 使用独立签名。两套 1.1.2 密钥已在本机逐一签名验签。
+正式版按 [baseline.json](baseline.json) 核对包名、证书 SHA-256 和版本码。每次发布都要保持同渠道证书不变，版本码高于该渠道上一正式版。普通版沿用历史 AOSP 公开 testkey，证书不能单独证明发布者身份。Solo 使用独立签名。1.1.3 两包沿用各自的 1.1.2 证书，正式版版本码均为 34669504。
 
 | 渠道 | applicationId | 证书 SHA-256 前 16 位 |
 |---|---|---|
@@ -125,12 +126,16 @@ git diff --stat $base upstream/experimental
 
 `main` 保留 Compat2，`upstream-rf` 是早期对照。先检查开发线是否已合入目标提交，再核对 RF 发布提交和对应 APK 的摘要。上游分支尖端可能包含尚未发布的修改。需要集成时，从已核对的 GP 开发提交建立独立分支和干净工作树，保留 RF 提交历史。逐项检查文件加载、Android 设置、绘制规则及子模块。按实际变更同步依赖清单和 Gradle 配置，分开验证两种包型。
 
+## 内置更新日志
+
+普通版和 Solo 共用 [gp_changelog.xml](../../src/android/app/src/main/res/values/gp_changelog.xml)。每次发版将新条目放在 `gp_changelog` 数组首位，保留旧版本和项目起源。每条按版本号、标题、带分组的正文排列。版本号使用应用版本名中 `-gp-` 之前的部分，供页面识别当前版。同步同名[简体中文](../../src/android/app/src/main/res/values-b+zh+CN/gp_changelog.xml)与[繁体中文](../../src/android/app/src/main/res/values-b+zh+TW/gp_changelog.xml)资源。构建后在「选项 → 更新日志」检查当前版、历史条目和折叠状态。页面不需要访问更新服务器。
+
 ## GP 更新通道
 
-发布 GP 1.1.2 并启用可选崩溃反馈时，两个 Gradle 构建任务均需显式添加 `-PgpReportUrl=https://azahar-gp-console.pages.dev/v1/report`。缺省只提供本地摘要。自行分发的分支请改用自己的服务。部署与回归说明见[崩溃反馈](../gp-reports/README.md)。
+发布 GP 1.1.3 并启用可选崩溃反馈时，两个 Gradle 构建任务均需显式添加 `-PgpReportUrl=https://azahar-gp-console.pages.dev/v1/report`。缺省只提供本地摘要。自行分发的分支请改用自己的服务。部署与回归说明见[崩溃反馈](../gp-reports/README.md)。
 
 1.0.3 起，普通版和 Solo 都从 `BaruaBee/Azahar-RF-GP` 检查更新。上面的 RF 下载链接只供构建时提取依赖。正常构建得到普通版。Solo 使用相同的 Gradle 任务，增加 `-PgpStandalone=true`。分开保存两个任务的产物，Solo 用原有的独立密钥签名。检查两个包各自的包名、证书和递增的 versionCode。
 
-GitHub 标签格式为 `gp-v1.1.2`，两个附件分别命名为 `Azahar-RF-GP-1.1.2-arm64.apk` 和 `Azahar-RF-GP-1.1.2-Solo-arm64.apk`。发布测试版时请勾选 GitHub 的 Pre-release。使用三段数字，可追加一个小写字母，排序示例为 `1.0.2 < 1.0.2a < 1.0.3`。应用的 versionName 在 `-gp-` 之前的部分须与标签版本一致。同版本重传不会再次提示更新。
+GitHub 标签格式为 `gp-v1.1.3`，两个附件分别命名为 `Azahar-RF-GP-1.1.3-arm64.apk` 和 `Azahar-RF-GP-1.1.3-Solo-arm64.apk`。发布测试版时请勾选 GitHub 的 Pre-release。使用三段数字，可追加一个小写字母，排序示例为 `1.0.2 < 1.0.2a < 1.0.3`。应用的 versionName 在 `-gp-` 之前的部分须与标签版本一致。同版本重传不会再次提示更新。
 
 发布前核对两份 APK 的 SHA-256。更新器默认从 GitHub API 读取最近 30 条发布记录，限流或网络异常时尝试公开发布页，按通道和包型过滤，要求 GitHub 提供对应附件的 SHA-256。未找到对应包时不会切换到另一种包型。下载后还会检查文件大小、摘要、包名、版本名、证书及内部版本号，最后交给 Android 安装器确认。

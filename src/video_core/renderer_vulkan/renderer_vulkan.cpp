@@ -2217,10 +2217,10 @@ void RendererVulkan::ReportGpuTime(bool secondary_visible) {
         if (copy.spans != 0) {
             text += fmt::format(" and copied in {:.2f} ms", per_span(copy));
         }
-        if (const auto [late, waited] = window.TakeLateImages(); late != 0) {
-            text += fmt::format(", {} of them with the display's image waited for on the render "
-                                "thread, {:.2f} ms each",
-                                late, ms(waited) / late);
+        if (const auto waits = window.TakeImageWaits(); waits.count != 0) {
+            text += fmt::format(", {} waits for a display image on the render thread, "
+                                "{:.2f} ms each, {:.2f} ms longest",
+                                waits.count, ms(waits.total) / waits.count, ms(waits.longest));
         }
         return text;
     };

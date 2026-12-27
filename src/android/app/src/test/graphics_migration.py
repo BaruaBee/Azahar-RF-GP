@@ -38,9 +38,9 @@ package android.content
 import java.io.ByteArrayOutputStream
 class Context {
     val contentResolver get() = this
-    fun openInputStream(uri:String) = disk[uri]?.byteInputStream()
-    fun openOutputStream(uri:String, mode:String) = object: ByteArrayOutputStream() {
-        override fun close() { disk[uri] = toString() }
+    fun openInputStream(uri:androidx.documentfile.provider.MockUri) = disk[uri.value]?.byteInputStream()
+    fun openOutputStream(uri:androidx.documentfile.provider.MockUri, mode:String) = object: ByteArrayOutputStream() {
+        override fun close() { disk[uri.value] = toString() }
     }
     fun getString(vararg args:Any?) = ""
     companion object { val disk = mutableMapOf<String,String>() }
@@ -48,12 +48,14 @@ class Context {
 
 package androidx.documentfile.provider
 import android.content.Context
-class DocumentFile(val uri:String) {
+class MockUri(val value:String) { val scheme="content"; val path:String?=null }
+class DocumentFile(val name:String) {
+    val uri=MockUri(name)
     fun findFile(name:String) = DocumentFile(name).takeIf { !name.endsWith(".ini") || name in Context.disk }
     fun createDirectory(name:String) = DocumentFile(name)
     fun createFile(type:String, name:String) = DocumentFile(name)
-    fun delete() = Context.disk.remove(uri) != null
-    companion object { fun fromTreeUri(ctx:Context, uri:String) = DocumentFile(uri) }
+    fun delete() = Context.disk.remove(name) != null
+    companion object { fun fromFile(file:java.io.File)=DocumentFile(file.path); fun fromTreeUri(ctx:Context, uri:String) = DocumentFile(uri) }
 }
 
 package org.citra.citra_emu
@@ -71,6 +73,7 @@ object NativeLibrary {
 package org.citra.citra_emu.utils
 object BuildUtil { const val storageProfile = "" }
 object DirectoryInitialization {
+    fun userRootRawDir():java.io.File? = null
     const val userDirectory = ""
     const val userPath = ""
     fun setCitraUserDirectory() = true

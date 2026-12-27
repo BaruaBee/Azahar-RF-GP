@@ -74,6 +74,7 @@ internal class StateCards(
             onDismiss()
         }
         ui.tabs.isVisible = !loadOnly
+        ui.loadTab.isEnabled = session?.manualPause != true
         ui.tabs.check(if (saving && !loadOnly) R.id.save_tab else R.id.load_tab)
         ui.tabs.addOnButtonCheckedListener { _, _, checked ->
             if (checked) render()

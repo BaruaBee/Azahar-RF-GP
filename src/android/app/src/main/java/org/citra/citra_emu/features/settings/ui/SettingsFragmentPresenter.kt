@@ -37,7 +37,6 @@ import org.citra.citra_emu.features.settings.model.BooleanSetting
 import org.citra.citra_emu.features.settings.model.CitraSettings
 import org.citra.citra_emu.features.settings.model.FloatSetting
 import org.citra.citra_emu.features.settings.model.InputMappingSetting
-import org.citra.citra_emu.features.settings.model.GraphicsAPI
 import org.citra.citra_emu.features.settings.model.IntListSetting
 import org.citra.citra_emu.features.settings.model.IntSetting
 import org.citra.citra_emu.features.settings.model.StringSetting
@@ -1193,8 +1192,7 @@ class SettingsFragmentPresenter(
 
     private fun addGraphicsSettings(sl: ArrayList<SettingsItem>) {
         setSectionTitle(R.string.preferences_graphics)
-        val vulkan = editingSettings.get(IntSetting.GRAPHICS_API) == GraphicsAPI.VULKAN.int
-        val smart = vulkan && editingSettings.get(IntSetting.TEXTURE_SAMPLING) == IntSetting.GP_ENHANCED
+        val smart = editingSettings.get(IntSetting.TEXTURE_SAMPLING) == IntSetting.GP_ENHANCED
 
         sl.apply {
             add(HeaderSetting(R.string.gp_graphics_quality))
@@ -1248,19 +1246,14 @@ class SettingsFragmentPresenter(
 
     private fun addManualGraphics(sl: ArrayList<SettingsItem>) {
         setSectionTitle(R.string.gp_manual_2d)
-        val vulkan = editingSettings.get(IntSetting.GRAPHICS_API) == GraphicsAPI.VULKAN.int
         val sampling = IntSetting.TEXTURE_SAMPLING
         val gp = editingSettings.get(sampling) == IntSetting.GP_ENHANCED
         val running = EmulationActivity.isRunning()
         // GP allocates resources at startup. Keep the other sampling modes live.
-        val ordinaryOnly = !gp && (running || !vulkan)
+        val ordinaryOnly = !gp && running
         sl.add(SingleChoiceSetting(
             editingSettings, sampling, R.string.texture_sampling_name,
-            when {
-                !vulkan -> R.string.gp_sampling_vulkan_only
-                running -> R.string.gp_sampling_running
-                else -> R.string.gp_sampling_summary
-            },
+            if (running) R.string.gp_sampling_running else R.string.gp_sampling_summary,
             R.array.textureSamplingNames, R.array.textureSamplingValues,
             sampling.key, sampling.defaultValue,
             ownValues = if (ordinaryOnly) IntArray(IntSetting.GP_ENHANCED) { it } else null,
@@ -1271,21 +1264,19 @@ class SettingsFragmentPresenter(
         ))
         sl.add(graphicsChoice(
             IntSetting.TEXTURE_FILTER, R.string.texture_filter_name,
-            if (vulkan && gp) R.string.gp_smart_filter_saved else R.string.gp_filter_summary,
+            if (gp) R.string.gp_smart_filter_saved else R.string.gp_filter_summary,
             R.array.textureFilterNames, R.array.textureFilterValues
         ).apply {
-            if (running && vulkan && editingSettings.filterControlsSampling()) {
+            if (running && editingSettings.filterControlsSampling()) {
                 isEnabled = false
                 disabledMessage = R.string.setting_not_editable_description
             }
         })
-        if (vulkan) {
-            sl.add(SubmenuSetting(
-                R.string.gp_enhancement_settings,
-                if (gp) R.string.gp_active_summary else R.string.gp_inactive_summary,
-                R.drawable.ic_graphics, GRAPHICS_GP
-            ))
-        }
+        sl.add(SubmenuSetting(
+            R.string.gp_enhancement_settings,
+            if (gp) R.string.gp_active_summary else R.string.gp_inactive_summary,
+            R.drawable.ic_graphics, GRAPHICS_GP
+        ))
     }
 
     private fun addGpGraphics(sl: ArrayList<SettingsItem>) {

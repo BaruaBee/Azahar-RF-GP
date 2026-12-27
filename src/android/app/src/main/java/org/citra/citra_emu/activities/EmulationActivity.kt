@@ -106,12 +106,12 @@ class EmulationActivity : AppCompatActivity() {
     internal fun deliverResumeLoad() {
         if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return
         val session = emulationViewModel.session ?: return
-        val slot = session.takeResumeLoad() ?: return
-        val generation = session.resumeGeneration.takeIf { it != 0L }
+        val request = session.takeResumeLoad() ?: return
+        val generation = request.generation.takeIf { it != 0L }
             ?: NativeLibrary.getStateGeneration()
         val target = processGame?.titleId ?: 0L
         if (generation == 0L || (target != 0L && target != NativeLibrary.getRunningTitleId()) ||
-            !NativeLibrary.loadState(slot, generation)
+            !NativeLibrary.loadState(request.slot, generation, request.token)
         ) {
             Toast.makeText(this, R.string.state_busy, Toast.LENGTH_SHORT).show()
         }
@@ -213,7 +213,8 @@ class EmulationActivity : AppCompatActivity() {
                 Log.info("[EmulationActivity] Loading save state slot $requestedSlot on running game")
                 // singleTop delivers the intent while the fragment is paused.
                 val generation = NativeLibrary.getStateGeneration()
-                if (!session.queueResumeLoad(requestedSlot, generation)) {
+                val token = intent.getLongExtra("loadStateToken", 0L)
+                if (!session.queueResumeLoad(requestedSlot, generation, token)) {
                     Toast.makeText(this, R.string.state_busy, Toast.LENGTH_SHORT).show()
                 }
                 return

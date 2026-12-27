@@ -86,6 +86,7 @@ import org.citra.citra_emu.features.input.Hotkey
 import org.citra.citra_emu.display.QuickGraphics
 import org.citra.citra_emu.display.StereoMode
 import org.citra.citra_emu.display.StereoWhichDisplay
+import org.citra.citra_emu.features.settings.model.AbstractSetting
 import org.citra.citra_emu.features.settings.model.StringSetting
 import org.citra.citra_emu.features.settings.model.BooleanSetting
 import org.citra.citra_emu.features.settings.model.CitraSettings
@@ -220,8 +221,10 @@ class EmulationFragment :
             requireActivity().intent.getIntExtra("loadStateSlot", -1)
         }
         pendingStartupLoadNotice = initialLoadStateSlot >= 0
+        val token = if (args.loadStateSlot >= 0) args.loadStateToken
+            else requireActivity().intent.getLongExtra("loadStateToken", 0L)
         emulationState = EmulationState(
-            launchPath, game.titleId, initialLoadStateSlot, emulationActivity.sessionForGame(), gameFd
+            launchPath, game.titleId, initialLoadStateSlot, token, emulationActivity.sessionForGame(), gameFd
         )
         screenAdjustmentUtil =
             ScreenAdjustmentUtil(
@@ -729,7 +732,7 @@ class EmulationFragment :
 
     private fun showStateSubmenu(isSaving: Boolean) {
         if (readingSlots || stateDialog?.isShowing == true) return
-        if (!emulationState.running) {
+        if (!emulationState.canUseStates(isSaving)) {
             Toast.makeText(context, R.string.state_resume_first, Toast.LENGTH_SHORT).show()
             return
         }
@@ -744,7 +747,7 @@ class EmulationFragment :
                 readingSlots = false
             }
             if (!isResumed || !isDrawerOpen() || title != NativeLibrary.getRunningTitleId()) return@launch
-            if (generation != NativeLibrary.getStateGeneration()) return@launch
+            if (!emulationState.canUseStates(isSaving) || generation != NativeLibrary.getStateGeneration()) return@launch
             if (states == null) {
                 Toast.makeText(context, R.string.state_busy, Toast.LENGTH_SHORT).show()
                 return@launch
@@ -753,6 +756,7 @@ class EmulationFragment :
                 requireContext(), title, states, generation, emulationViewModel.session
             ).show(isSaving, onDismiss = { stateDialog = null }) { save, request, state ->
                 if (!isResumed || !isDrawerOpen() || title != NativeLibrary.getRunningTitleId()) return@show false
+                if (!emulationState.canUseStates(save)) return@show false
                 val accepted = if (save) {
                     NativeLibrary.saveState(request, state?.token ?: 1L, generation)
                 } else NativeLibrary.loadState(request, generation, state?.token ?: return@show false)
@@ -1326,17 +1330,30 @@ class EmulationFragment :
         val latencyValues = resources.getIntArray(R.array.latencyModeValues)
         val runAheadNames = resources.getStringArray(R.array.runAheadFramesNames)
         val runAheadValues = resources.getIntArray(R.array.runAheadFramesValues)
-        var latencyMode = activeSettings.get(IntSetting.LATENCY_MODE)
+        val session = EmulationViewModel.GraphicsSession()
+        val settings = activeSettings
+        val originalMode = settings.get(IntSetting.LATENCY_MODE)
             .coerceIn(latencyValues.first(), latencyValues.last())
-        var runAhead = activeSettings.get(IntSetting.RUN_AHEAD_FRAMES)
+        val originalFrames = settings.get(IntSetting.RUN_AHEAD_FRAMES)
             .coerceIn(runAheadValues.first(), runAheadValues.last())
-        var changed = false
+        val activeMode = NativeLibrary.getActiveLatencyMode()
+            .coerceIn(latencyValues.first(), latencyValues.last())
+        val ultra = latencyValues.last()
+        var latencyMode = originalMode
+        var runAhead = originalFrames
+
+        // Entering or leaving front-buffer presentation requires a new game window.
+        fun liveMode(mode: Int) = if (mode == ultra || activeMode == ultra) activeMode else mode
 
         dialogBinding.apply {
-            fun applyChoice() {
-                changed = true
-                screenAdjustmentUtil.changeLatencySettings(latencyMode, runAhead)
+            fun showActiveMode() {
+                textLatencyMode.text = if (liveMode(latencyMode) == latencyMode) {
+                    getString(R.string.latency_mode)
+                } else {
+                    getString(R.string.latency_mode_restart, latencyNames[latencyValues.indexOf(activeMode)])
+                }
             }
+            showActiveMode()
 
             latencyNames.forEachIndexed { index, name ->
                 val button = MaterialRadioButton(latencyModes.context).apply {
@@ -1371,12 +1388,16 @@ class EmulationFragment :
             }
 
             latencyModes.setOnCheckedChangeListener { group, checkedId ->
+                val previous = liveMode(latencyMode)
                 latencyMode = latencyValues[group.indexOfChild(group.findViewById(checkedId))]
-                applyChoice()
+                showActiveMode()
+                if (liveMode(latencyMode) != previous) {
+                    NativeLibrary.setLatencySettings(liveMode(latencyMode), runAhead)
+                }
             }
             runAheadFrames.setOnCheckedChangeListener { group, checkedId ->
                 runAhead = runAheadValues[group.indexOfChild(group.findViewById(checkedId))]
-                applyChoice()
+                NativeLibrary.setLatencySettings(liveMode(latencyMode), runAhead)
             }
         }
 
@@ -1385,8 +1406,19 @@ class EmulationFragment :
             .setView(dialogBinding.root)
             .setPositiveButton(R.string.emulation_done, null)
             .setOnDismissListener {
-                if (changed) {
-                    screenAdjustmentUtil.saveLatencySettings()
+                if (!session.current()) return@setOnDismissListener
+                val changes = buildMap<AbstractSetting<*>, Any> {
+                    if (latencyMode != originalMode) put(IntSetting.LATENCY_MODE, latencyMode)
+                    if (runAhead != originalFrames) put(IntSetting.RUN_AHEAD_FRAMES, runAhead)
+                }
+                if (changes.isNotEmpty()) lifecycleScope.launch {
+                    if (!SettingsFile.saveChanges(settings, changes) && session.current()) {
+                        NativeLibrary.setLatencySettings(
+                            liveMode(settings.get(IntSetting.LATENCY_MODE)),
+                            settings.get(IntSetting.RUN_AHEAD_FRAMES)
+                        )
+                        Toast.makeText(context, R.string.gp_save_error, Toast.LENGTH_LONG).show()
+                    }
                 }
             }
             .create()
@@ -2057,6 +2089,7 @@ class EmulationFragment :
         private val gamePath: String,
         private val titleId: Long,
         private var startupLoadStateSlot: Int,
+        private val startupLoadStateToken: Long,
         private val owner: EmulationSession,
         private var gameFd: ParcelFileDescriptor?
     ) {
@@ -2071,7 +2104,8 @@ class EmulationFragment :
         private var foreground = false
         private var confirmingExit = false
         private var surface: Surface? = null
-        val running get() = owner.running
+        fun canUseStates(save: Boolean) =
+            owner.canAcceptRequests && (owner.running || (save && owner.manualSaveAllowed))
         val manualPause get() = owner.manualPause
         val held get() = manualPause || confirmingExit
 
@@ -2164,7 +2198,7 @@ class EmulationFragment :
                     Log.beginGame()
                     val session = CrashLogs.begin(titleId)
                     val result = CiaDocuments.withExternalContent(GameHelper.addOnsFor(titleId)) {
-                        NativeLibrary.run(gamePath, launch, slotToLoad, it)
+                        NativeLibrary.run(gamePath, launch, slotToLoad, startupLoadStateToken, it)
                     }
                     val exit = SessionExit(result, NativeLibrary.CoreError.ShutdownRequested.value)
                     if (exit.saveFailed) {

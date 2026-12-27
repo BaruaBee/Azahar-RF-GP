@@ -7,18 +7,23 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <span>
+#include <type_traits>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <fmt/format.h>
 #include <nihstro/inline_assembly.h>
+#include "core/core.h"
+#include "video_core/heuristics/subpixel_cull_policy.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/pica/regs_internal.h"
 #include "video_core/pica/shader_setup.h"
 #include "video_core/pica/shader_unit.h"
+#include "video_core/pica/vertex_loader.h"
 #include "video_core/rasterizer_cache/surface_params.h"
 #include "video_core/rasterizer_cache/texture_codec.h"
 #include "video_core/rasterizer_cache/utils.h"
@@ -1027,6 +1032,42 @@ TEST_CASE("PICA200 ETC1 differential overflow wraps mod 32 and avoids ETC2 modes
     // Non-overflowing differential (b2) and individual (b3) preserved verbatim.
     REQUIRE(out2 == b2);
     REQUIRE(out3 == b3);
+}
+
+TEST_CASE("DrawArrays and DrawElements load different SHORT3 streams for culling",
+          "[video_core][vertex_loader]") {
+    // Callers must explicitly choose the same mode as the draw.
+    static_assert(!std::is_constructible_v<Pica::VertexLoader, Memory::MemorySystem&,
+                                           const Pica::PipelineRegs&>);
+    Core::System system;
+    Memory::MemorySystem memory{system};
+    constexpr PAddr base = Memory::VRAM_PADDR;
+    constexpr std::array<s16, 12> data{0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0};
+    auto* bytes = memory.GetPhysicalPointer(base);
+    REQUIRE(bytes != nullptr);
+    std::memcpy(bytes, data.data(), sizeof(data));
+
+    Pica::PipelineRegs pipeline{};
+    auto& va = pipeline.vertex_attributes;
+    va.format0.Assign(Pica::PipelineRegs::VertexAttributeFormat::SHORT);
+    va.size0.Assign(2);
+    va.attribute_loaders[0].byte_count.Assign(8);
+    va.attribute_loaders[0].component_count.Assign(1);
+    const auto culled = [&](bool indexed) {
+        const Pica::VertexLoader loader{memory, pipeline, indexed};
+        Pica::AttributeBuffer inputs{}, defaults{};
+        std::array<float, 3> x{}, y{}, w{1, 1, 1};
+        for (u32 i = 0; i < x.size(); ++i) {
+            loader.LoadVertex(base, i, i, inputs, defaults);
+            x[i] = (1 + inputs[0].x.ToFloat32()) * 200;
+            y[i] = (1 + inputs[0].y.ToFloat32()) * 120;
+        }
+        return VideoCore::SubpixelCullPolicy::EvaluateTriangleList(x, y, w).all_culled;
+    };
+    CHECK_FALSE(culled(false));
+    CHECK(culled(true));
+    va.attribute_loaders[0].byte_count.Assign(6);
+    CHECK_FALSE(culled(true));
 }
 
 TEST_CASE("PICA200 fragment shader accuracy: Dot3 alpha, 128-centered bump, ProcTex RMax",

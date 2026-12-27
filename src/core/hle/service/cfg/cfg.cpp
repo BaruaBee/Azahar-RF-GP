@@ -31,6 +31,7 @@
 #include "core/hle/service/cfg/cfg_nor.h"
 #include "core/hle/service/cfg/cfg_s.h"
 #include "core/hle/service/cfg/cfg_u.h"
+#include "core/hle/service/system_save.h"
 #include "core/hw/unique_data.h"
 #include "core/loader/loader.h"
 #ifdef HAVE_LIBRETRO
@@ -518,8 +519,11 @@ void Module::Interface::SecureInfoGetSerialNo(Kernel::HLERequestContext& ctx) {
 void Module::Interface::SetUUIDClockSequence(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
 
-    cfg->mcu_data.clock_sequence = rp.Pop<u16>();
-    cfg->SaveMCUConfig();
+    const u16 clock_sequence = rp.Pop<u16>();
+    if (!DeferSystemSaveWrite(cfg->system)) {
+        cfg->mcu_data.clock_sequence = clock_sequence;
+        cfg->SaveMCUConfig();
+    }
 
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
     rb.Push(ResultSuccess);
@@ -755,6 +759,11 @@ ResultVal<void*> Module::GetConfigBlockPointer(u32 block_id, u32 size, AccessFla
 
     if (itr == std::end(config->block_entries)) {
         if (HasDefaultConfigBlock(static_cast<ConfigBlockID>(block_id))) {
+            // MoveConfigStateFrom keeps this buffer across rollback. Even an implicit
+            // repair on a read must wait until the canonical frame.
+            if (DeferSystemSaveWrite(system)) {
+                return ResultUnknown;
+            }
             LOG_WARNING(Service_CFG,
                         "Config block 0x{:X} with flags {} and size {} was not found, creating "
                         "from defaults.",
@@ -859,6 +868,9 @@ Result Module::SetConfigBlock(u32 block_id, u32 size, AccessFlag accesss_flag, c
     if (load_savegame_res.IsError()) {
         return load_savegame_res;
     }
+    if (DeferSystemSaveWrite(system)) {
+        return ResultSuccess;
+    }
 
     void* pointer = nullptr;
     CASCADE_RESULT(pointer, GetConfigBlockPointer(block_id, size, accesss_flag));
@@ -916,6 +928,9 @@ Result Module::UpdateConfigNANDSavegame() {
     if (load_savegame_res.IsError()) {
         return load_savegame_res;
     }
+    if (DeferSystemSaveWrite(system)) {
+        return ResultSuccess;
+    }
 
     LOG_DEBUG(Service_CFG, "Saving config file to NAND");
 
@@ -937,6 +952,9 @@ Result Module::UpdateConfigNANDSavegame() {
 Result Module::FormatConfig() {
     if (load_savegame_res.IsError()) {
         return load_savegame_res;
+    }
+    if (DeferSystemSaveWrite(system)) {
+        return ResultSuccess;
     }
 
     Result res = DeleteConfigNANDSaveFile();

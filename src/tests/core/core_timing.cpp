@@ -11,6 +11,8 @@
 #include <boost/archive/binary_iarchive.hpp>
 #include <boost/archive/binary_oarchive.hpp>
 #include "common/file_util.h"
+#include "common/scope_exit.h"
+#include "common/settings.h"
 #include "common/thread_queue_list.h"
 #include "core/core.h"
 #include "core/core_timing.h"
@@ -35,6 +37,27 @@ TEST_CASE("Restoring emulated time does not create a limiter backlog", "[core][t
         limiter.DoFrameLimiting(time + 16ms);
         CHECK(limiter.LastIntervalEmulated() == 16ms);
         waits = 0;
+    }
+}
+
+TEST_CASE("Temporary speed changes resume pacing after unlimited frames", "[core][timing]") {
+    using namespace std::chrono_literals;
+    const auto saved = Settings::temporary_frame_limit.load();
+    SCOPE_EXIT({ Settings::SetTemporaryFrameLimit(saved); });
+
+    Core::FrameLimiter limiter{};
+    unsigned waits = 0;
+    limiter.SetWaitCallback([&](auto) { ++waits; });
+    auto elapsed = 0s;
+    limiter.ResetTiming(elapsed);
+    for (const double limit : {0.0, 100.0, 0.0, 200.0, 0.0}) {
+        Settings::SetTemporaryFrameLimit(limit);
+        waits = 0;
+        // Advance far enough to require pacing even on slow test hosts.
+        elapsed += 10s;
+        limiter.DoFrameLimiting(elapsed);
+        CHECK(limiter.LastIntervalEmulated() == 10s);
+        CHECK(waits == (limit == 0.0 ? 0u : 1u));
     }
 }
 

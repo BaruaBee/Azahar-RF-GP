@@ -37,6 +37,8 @@ Input* NDKMotionHandler() {return nullptr;}
 bool shown;
 namespace Common::Hitches { void NotePaused(bool) {} }
 std::promise<void> sleeping;
+std::promise<void> saved;
+std::atomic_bool pending{};
 std::string events;
 void SetPlayTimeRunning(int, bool running) {
     events += running ? 'T' : 't';
@@ -64,9 +66,15 @@ struct Sim {
     void SetOutputPaused(bool paused) {events += paused ? 'm' : 'M';}
     void StartPerfInterval() {events += 'R';}
     bool SaveFailed() const {return saves && result == R::ErrorSavestate;}
-    bool HasPendingSave() const {return saves && *saves == 0;}
-    R RunLoop() {
-        events += 'F';
+    bool HasPendingSave() const {return pending || (saves && *saves == 0);}
+    R RunLoop(bool tight, bool paused) {
+        assert(tight);
+        events += paused ? 'S' : 'F';
+        if (pending.exchange(false)) {
+            assert(paused);
+            saved.set_value();
+            return R::Success;
+        }
         if (HasPendingSave()) ++*saves;
         if (interrupt) stop(ticket);
         return result;
@@ -78,7 +86,7 @@ R run(Sim system, int& diagnostic) {
     const auto ticket = system.ticket;
     const int program_id = 1;
 """
-code += part("    while (!stop_run || system.HasPendingSave()) {", "\n    return Core::System::ResultStatus::Success;")
+code += part("    bool suspended = false;", "\n    return Core::System::ResultStatus::Success;")
 code += r"""
     return R::Success;
 }
@@ -95,12 +103,21 @@ int main() {
             return run({ticket, true, R::Success, ""}, diagnostic);
         });
         assert(parked.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        saved = {};
+        auto complete = saved.get_future();
+        {
+            std::lock_guard lock(paused_mutex);
+            pending = true;
+        }
+        running_cv.notify_one();
+        assert(complete.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        assert(pause_emulation);
         if (cancel) stop(ticket);
         else Java_org_citra_citra_1emu_NativeLibrary_unPauseEmulation(nullptr, nullptr);
         assert(worker.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
         assert(worker.get() == R::Success);
         // Mute, stop timer. Only resume polls the window, restarts timing and produces a frame.
-        assert(events == (cancel ? "mt" : "mtWTRMF"));
+        assert(events == (cancel ? "mtS" : "mtSWTRMF"));
     }
     const auto a=start(), b=start();
     stop(a);
@@ -126,11 +143,13 @@ int main() {
     run({id,true,R::Success,""},clean);
     assert(!shown && clean==0);
     int saves = 0;
+    sleeping = {};
     pause_emulation = true;
     run({id,false,R::Success,"",&saves},clean);
     assert(saves == 1 && !shown && clean == 0);
     for (auto detail : {"disk full", "replace failed", "async timeout"}) {
         int attempted=0, notice=0;
+        sleeping = {};
         const auto result=run({id,false,R::ErrorSavestate,detail,&attempted},notice);
         assert(result==R::ErrorSavestate && attempted==1 && !shown && notice==1103);
     }

@@ -53,6 +53,7 @@ DEFAULT_PATHS = [
     "src/video_core/pica/list_handover.h",
     "src/video_core/renderer_vulkan/vk_cache_load_policy.h",
     "src/video_core/renderer_vulkan/vk_compiler_worker_policy.h",
+    "src/video_core/renderer_vulkan/vk_small_draw_policy.h",
     "src/video_core/renderer_vulkan/vk_depth_first_policy.h",
     "src/video_core/renderer_vulkan/vk_draw_reuse_policy.h",
     "src/video_core/renderer_vulkan/image_pool_policy.h",

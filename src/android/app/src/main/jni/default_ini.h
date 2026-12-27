@@ -146,8 +146,7 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 )") DECLARE_KEY(cpu_clock_percentage) BOOST_HANA_STRING(R"(
 
 [Renderer]
-# Whether to render using OpenGL
-# 1: OpenGL ES, 2: Vulkan (default)
+# Legacy preference. GP for Android uses Vulkan without rewriting this value.
 )") DECLARE_KEY(graphics_api) BOOST_HANA_STRING(R"(
 
 # Whether to compile shaders on multiple worker threads (Vulkan only)

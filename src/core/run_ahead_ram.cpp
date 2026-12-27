@@ -75,13 +75,6 @@ void RunAheadRamDelta::Configure(std::span<const Region> new_regions,
     max_undo_pages = std::max<std::uint32_t>(max_undo_pages_, 1);
     max_hot_pages = max_hot_pages_;
 
-    for (auto& slot : slots) {
-        slot.slab.clear();
-        slot.entries.clear();
-        slot.count = 0;
-        slot.pre_captured_count = 0;
-        slot.overflowed = false;
-    }
     // Pre-allocate slot 0 upfront; slots 1..MAX_SLOTS-1 allocate lazily only when depth > 1.
     slots[0].slab.resize(static_cast<std::size_t>(max_undo_pages) * PAGE_SIZE);
     slots[0].entries.resize(max_undo_pages);
@@ -997,11 +990,12 @@ void RunAheadRamDelta::Reset() {
             dirty_flags[p].store(0, std::memory_order_relaxed);
         }
     }
-    for (auto& slot : slots) {
-        slot.count = 0;
-        slot.pre_captured_count = 0;
-        slot.overflowed = false;
-    }
+    // Reset is for teardown/reconfiguration only. Commit keeps the slabs warm between frames.
+    slots = {};
+    active_slab_ptr = nullptr;
+    active_entries_ptr = nullptr;
+    fault_view = {};
+    mapped_runs.clear();
     ring_head = 0;
     ring_count = 0;
     active_slot_idx = 0;

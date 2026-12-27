@@ -13,6 +13,7 @@
 #include "video_core/pica/viewport_cover_policy.h"
 #include "video_core/pica/wide_screen_policy.h"
 #include "video_core/shader/generator/pica_fs_config.h"
+#include "video_core/texture/texture_decode.h"
 
 namespace Pica {
 namespace {
@@ -902,6 +903,23 @@ TEST_CASE("ListRepeatPolicy bottom-screen, role-move, prefix, and backoff helper
     CHECK(ListRepeatPolicy::NextRecordAfterCheckFailure(100, 2) == 164);
 }
 
+TEST_CASE("Texture footprint includes sampled levels and clamps to complete tiles", "[video_core]") {
+    TexturingRegs regs{};
+    auto& texture = regs.texture0;
+    texture.width.Assign(64);
+    texture.height.Assign(64);
+    const auto bytes = [&] { return Texture::TextureBytes(regs.GetTextures()[0]); };
+    CHECK(bytes() == 16384);
+    texture.lod.max_level.Assign(1);
+    CHECK(bytes() == 20480);
+    texture.lod.max_level.Assign(7);
+    CHECK(bytes() == (4096 + 1024 + 256 + 64) * 4);
+    regs.texture0_format.Assign(TexturingRegs::TextureFormat::ETC1);
+    CHECK(bytes() == (4096 + 1024 + 256 + 64) / 2);
+    regs.texture0_format.Assign(TexturingRegs::TextureFormat::ETC1A4);
+    CHECK(bytes() == 4096 + 1024 + 256 + 64);
+}
+
 TEST_CASE("TextureUsagePolicy identifies referenced vs unreferenced PICA texture units",
           "[video_core][pica_texture_usage]") {
     using Stage = TexturingRegs::TevStageConfig;
@@ -922,6 +940,49 @@ TEST_CASE("TextureUsagePolicy identifies referenced vs unreferenced PICA texture
         }
         return regs;
     };
+
+    SECTION("Both first-stage Previous inputs resolve before the passthrough test") {
+        auto regs = make_base();
+        auto& stage = regs.texturing.tev_stage0;
+        stage.color_source3.Assign(Source::Texture0);
+        stage.alpha_source3.Assign(Source::Texture0);
+        const Shader::FSConfig indirect{regs};
+        stage.color_source1.Assign(Source::Texture0);
+        stage.alpha_source1.Assign(Source::Texture0);
+        const Shader::FSConfig direct{regs};
+        CHECK(indirect.texture.tev_stages[0].sources_raw ==
+              direct.texture.tev_stages[0].sources_raw);
+        CHECK(indirect.texture.tev_stages[1].sources_raw ==
+              regs.texturing.tev_stage1.sources_raw);
+    }
+
+    SECTION("TEV0 Previous and alpha dot products use the shader's actual inputs") {
+        auto regs = make_base();
+        auto& t = regs.texturing;
+        t.main_config.texture0_enable.Assign(1);
+        t.texture0.type.Assign(TexType::Texture2D);
+        auto& stage = t.tev_stage0;
+        stage.color_source1.Assign(Source::PrimaryColor);
+        stage.alpha_source3.Assign(Source::Texture0);
+        CHECK(TextureUsagePolicy::SampledUnits(regs) == 1u);
+        stage.alpha_source1.Assign(Source::PrimaryColor);
+        stage.color_source1.Assign(Source::Previous);
+        stage.color_source3.Assign(Source::Texture0);
+        CHECK(TextureUsagePolicy::SampledUnits(regs) == 1u);
+        CHECK(TextureUsagePolicy::TevUnits(stage, 1) == 0u);
+        stage.color_source1.Assign(Source::PrimaryColor);
+        stage.color_source2.Assign(Source::Texture0);
+        stage.alpha_op.Assign(Op::Dot3_RGB);
+        CHECK(TextureUsagePolicy::SampledUnits(regs) == 1u);
+        stage.color_source2.Assign(Source::Constant);
+        stage.alpha_source1.Assign(Source::Texture0);
+        CHECK(TextureUsagePolicy::SampledUnits(regs) == 0u);
+        stage.alpha_op.Assign(Op::Replace);
+        stage.color_op.Assign(Op::Dot3_RGBA);
+        CHECK(TextureUsagePolicy::SampledUnits(regs) == 0u);
+        stage.color_source2.Assign(Source::Texture3);
+        CHECK(TextureUsagePolicy::TevUnits(stage, 0) == 8u);
+    }
 
     // DQXI sky-dome case: texture0 enabled as 2D, but TEV stage 0 only uses PrimaryColor * Constant.
     {

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 #include "common/common_types.h"
 #include "core/heuristics/run_ahead_policy.h"
@@ -22,6 +23,11 @@ class System;
 /// RAM dirty-page tracker, and checkpoint preservation context on behalf of `Core::System`.
 class RunAheadController {
 public:
+    /// In-place restore has already invalidated the old guest. Never resume it.
+    struct RestoreError : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
+
     explicit RunAheadController(System& system);
     ~RunAheadController();
 
@@ -85,9 +91,8 @@ public:
     /// Cleanly disengages Run-Ahead, committing speculative audio/RAM state if active.
     void Disengage(bool keep_audio_margin = false);
 
-    /// Disengages ahead of a save state. A speculative frame that left out a side effect (such as a
-    /// write to a save file) is rolled back first, so that the save state does not contain it.
-    void DisengageForSaveState();
+    /// Before saving or disabling, roll back a frame that skipped a side effect.
+    void FinishPendingFrame();
 
     /// Full teardown on `System::Shutdown()`: disengages and releases all slabs/buffers/handles.
     void Reset();
@@ -111,6 +116,7 @@ private:
     /// Whether the speculative frame left out a side effect and can still be rolled back
     [[nodiscard]] bool MustRollBack() const;
     void ReleaseDynamicBuffers();
+    void ClearCheckpoints();
     void LogTelemetryIfDue();
 
     System& system;
@@ -125,6 +131,7 @@ private:
     bool ring_coalesced{false};
     RunAheadPolicy::InputSnapshot frozen_input{};
     struct CheckpointSlot {
+        RunAheadCheckpointContext::Readers readers;
         std::vector<u8> flat_buf;
         std::vector<u8> boost_buf;
         std::size_t boost_size{0};
@@ -139,6 +146,7 @@ private:
     std::size_t last_ckpt_kern_bytes{0};
     std::vector<RunAheadRamDelta::RestoredPage> restored_pages;
     bool boundary_pending{false};
+    bool disable_pending{false};
     std::atomic<bool> speculation_aborted{false};
     std::atomic<bool> stop_requested{false};
     std::atomic<bool> vma_mutated{false};

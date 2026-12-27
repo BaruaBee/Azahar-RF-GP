@@ -26,6 +26,7 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/process.h"
 #include "core/hle/kernel/vm_manager.h"
+#include "core/hle/service/am/am.h"
 #include "core/hle/service/apt/applet_manager.h"
 #include "core/hle/service/apt/apt.h"
 #include "core/hle/service/fs/archive.h"
@@ -125,7 +126,11 @@ RunAheadController::RunAheadController(System& system_) : system(system_) {}
 RunAheadController::~RunAheadController() = default;
 
 void RunAheadController::NoteFrameBoundary() {
-    if (phase != Phase::Idle || Settings::values.run_ahead_frames.GetValue() > 0) {
+    // A bypass (including async I/O) can leave the JIT in speculative mode while idle.
+    if (Settings::values.run_ahead_frames.GetValue() > 0) {
+        disable_pending = true;
+    }
+    if (disable_pending || phase != Phase::Idle) {
         boundary_pending = true;
     }
 }
@@ -154,7 +159,7 @@ bool RunAheadController::MustRollBack() const {
            !ram.Overflowed();
 }
 
-void RunAheadController::DisengageForSaveState() {
+void RunAheadController::FinishPendingFrame() {
     if (MustRollBack()) {
         RollbackAndDisengage();
     } else {
@@ -196,6 +201,13 @@ void RunAheadController::ProcessBoundary() {
             ++async_disengages;
         }
         Disengage(/*keep_audio_margin=*/Settings::values.run_ahead_frames.GetValue() > 0);
+    } else if (Settings::values.run_ahead_frames.GetValue() <= 0) {
+        FinishPendingFrame();
+        for (auto& core : system.cpu_cores) {
+            core->SyncRunAheadJitMode(false);
+        }
+        ReleaseDynamicBuffers();
+        policy.Reset();
     } else {
         StepAtBoundary();
     }
@@ -211,16 +223,13 @@ void RunAheadController::Reset() {
 }
 
 void RunAheadController::ReleaseDynamicBuffers() {
+    disable_pending = false;
     if (ram_configured) {
         ram.Reset();
         ram_configured = false;
     }
     vma_snapshots.reset();
-    for (auto& slot : checkpoint_ring) {
-        std::vector<u8>{}.swap(slot.flat_buf);
-        std::vector<u8>{}.swap(slot.boost_buf);
-        slot.boost_size = 0;
-    }
+    checkpoint_ring = {};
     std::vector<RunAheadRamDelta::RestoredPage>{}.swap(restored_pages);
     checkpoint_context.Reset();
 }
@@ -256,6 +265,9 @@ bool RunAheadController::IsEligible() const {
         system.save_state_request_status != System::SaveStateStatus::NONE) {
         return false;
     }
+    if (const auto am = Service::AM::GetModule(system); am && am->HasImportContext()) {
+        return false;
+    }
     if (const auto apt = Service::APT::GetModule(system)) {
         if (const auto& mgr = apt->GetAppletManager(); mgr && mgr->HasActiveOrLoadedApplet()) {
             return false;
@@ -281,6 +293,8 @@ void RunAheadController::Disengage(bool keep_audio_margin) {
         }
     }
     if (system.gpu) {
+        // Drain writers before detaching the undo log or releasing its backing pages.
+        system.gpu->WaitIdle();
         system.gpu->SetRunAheadSuppressPresent(false);
     }
     if (system.service_manager) {
@@ -292,7 +306,7 @@ void RunAheadController::Disengage(bool keep_audio_margin) {
         system.memory->SetRunAheadRamDelta(nullptr);
     }
     ram.Commit(/*keep_armed=*/false);
-    checkpoint_context.ClearStashedDiskFiles();
+    checkpoint_context.Reset();
     if (vma_snapshots) {
         vma_snapshots->Clear();
     }
@@ -301,9 +315,7 @@ void RunAheadController::Disengage(bool keep_audio_margin) {
         // never presents a <= 0 or 2x emulated_dt_us to AutoFrameDelay on the next VBlank.
         system.frame_limiter.SyncEmulatedTime(system.timing->GetGlobalTimeUs());
     }
-    ckpt_ring_head = 0;
-    ckpt_ring_count = 0;
-    ring_coalesced = false;
+    ClearCheckpoints();
     target_depth = 0;
     remaining_prime = 0;
     defer_intermediate_ckpt = false;
@@ -411,7 +423,8 @@ bool RunAheadController::CaptureCheckpoint() {
     std::size_t arch_bytes = 0;
     std::size_t kern_bytes = 0;
     try {
-        RunAheadCheckpointContext::Scope ckpt_scope(checkpoint_context, system.memory.get());
+        RunAheadCheckpointContext::Scope ckpt_scope(checkpoint_context, system.memory.get(),
+                                                    slot.readers);
         system.save_state_status = System::SaveStateStatus::SAVING;
         SCOPE_EXIT({ system.save_state_status = System::SaveStateStatus::NONE; });
 
@@ -469,6 +482,7 @@ bool RunAheadController::CaptureCheckpoint() {
             break;
         }
     } catch (const std::exception& e) {
+        slot.readers.clear();
         LOG_ERROR(Core, "[RUNAHEAD] Checkpoint capture failed: {}", e.what());
         return false;
     }
@@ -494,14 +508,21 @@ bool RunAheadController::CaptureCheckpoint() {
     return true;
 }
 
-bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
+bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) try {
     auto* const dsp_hle = dynamic_cast<AudioCore::DspHle*>(system.dsp_core.get());
     if (!dsp_hle || !system.memory || !system.timing || !system.gpu || !system.kernel ||
         ckpt_ring_count == 0) {
         return false;
     }
-    const auto& oldest_slot = checkpoint_ring[ckpt_ring_head];
+    auto& oldest_slot = checkpoint_ring[ckpt_ring_head];
     if (oldest_slot.flat_buf.empty() || oldest_slot.boost_size == 0) {
+        return false;
+    }
+
+    // Decoder writebacks may exhaust the last undo slot after the boundary check.
+    // Keep the whole frame in that case, before replacing any CPU or timing state.
+    const auto idle = system.gpu->WaitIdle();
+    if (ram.Overflowed()) {
         return false;
     }
 
@@ -526,7 +547,8 @@ bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
     // ServiceManager::FinishRunAheadRestore() so old destructors (~Process, ~SharedMemory,
     // ~AppletManager, ~CAM::Module, GSP_GPU::ClientDisconnected) do not wipe live FCRAM,
     // preserved PageTables, or newly restored Core::Timing events.
-    RunAheadCheckpointContext::Scope ckpt_scope(checkpoint_context, system.memory.get());
+    RunAheadCheckpointContext::Scope ckpt_scope(checkpoint_context, system.memory.get(),
+                                                oldest_slot.readers);
     system.save_state_status = System::SaveStateStatus::LOADING;
     SCOPE_EXIT({
         system.save_state_status = System::SaveStateStatus::NONE;
@@ -550,10 +572,6 @@ bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
             }
         }
 
-        // Overlap CPU/HLE/Kernel state teardown & deserialization with the GPU decoder thread
-        // finishing composition of the just-presented frame. Keep RunAheadRamDelta armed until
-        // after `PrepareForRunAheadAfterTimingRestore()` (`WaitIdle`) so any trailing decoder
-        // writes to guest RAM are still captured and cleanly rolled back.
         // Pass reset_aac=false so FAAD2 keeps its live MDCT overlap-add state across rollbacks.
         dsp_hle->PrepareForStateLoad(/*reset_aac=*/false);
         system.service_manager->PrepareForRunAheadRestore(ckpt_ring_head);
@@ -567,23 +585,23 @@ bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
         }
         dsp_hle->RebindTiming();
 
-        try {
+        {
+            // A successful timing restore locks scheduling until deserialization completes.
+            // Teardown also needs the queue unlocked if a later subsystem fails.
+            SCOPE_EXIT({ system.timing->UnlockEventQueue(); });
             RunAheadReader flat_reader(oldest_slot.flat_buf);
             const auto tf0 = std::chrono::steady_clock::now();
             if (!system.timing->LoadRunAheadState(flat_reader)) {
-                LOG_ERROR(Core, "[RUNAHEAD] Flat Timing restore failed");
-                return false;
+                throw std::runtime_error("Flat Timing restore failed");
             }
             for (u32 i = 0; i < num_cores; ++i) {
                 if (!system.cpu_cores[i]->LoadRunAheadState(flat_reader)) {
-                    LOG_ERROR(Core, "[RUNAHEAD] Flat CPU core {} restore failed", i);
-                    return false;
+                    throw std::runtime_error(fmt::format("Flat CPU core {} restore failed", i));
                 }
             }
             if (!dsp_hle->LoadRunAheadState(flat_reader) ||
                 !system.memory->LoadRunAheadState(flat_reader)) {
-                LOG_ERROR(Core, "[RUNAHEAD] Flat DSP/Memory restore failed");
-                return false;
+                throw std::runtime_error("Flat DSP/Memory restore failed");
             }
             const auto tf1 = std::chrono::steady_clock::now();
 
@@ -599,8 +617,7 @@ bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
             ar&* system.kernel.get();
             const auto tk1 = std::chrono::steady_clock::now();
 
-            // Decoder thread has usually finished composing during the CPU restore above.
-            system.gpu->PrepareForRunAheadAfterTimingRestore();
+            system.gpu->PrepareForRunAheadAfterTimingRestore(idle);
 
             restored_pages.clear();
             ram.Rollback(&restored_pages, /*keep_armed=*/keep_ram_armed);
@@ -612,8 +629,7 @@ bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
 
             const auto tg0 = std::chrono::steady_clock::now();
             if (!system.gpu->LoadRunAheadState(flat_reader)) {
-                LOG_ERROR(Core, "[RUNAHEAD] Flat GPU restore failed");
-                return false;
+                throw std::runtime_error("Flat GPU restore failed");
             }
             system.gpu->SyncNextVBlankTicks();
             const auto tg1 = std::chrono::steady_clock::now();
@@ -621,12 +637,8 @@ bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
             sm_us = us_since(tsm0, tsm1);
             arch_us = us_since(tsm1, ta1);
             kern_us = us_since(ta1, tk1);
-        } catch (const std::exception& e) {
-            LOG_ERROR(Core, "[RUNAHEAD] Checkpoint restore failed: {}", e.what());
-            return false;
         }
 
-        system.timing->UnlockEventQueue();
         system.running_core = system.cpu_cores[0].get();
         system.kernel->SetRunningCPU(system.running_core);
         system.curr_core_reschedule_pending = false;
@@ -687,9 +699,7 @@ bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
     // Note: cheat_engine stays alive in place and timing->Reset(..., keep_event_types=true) +
     // `ar&* timing` already restores its exact CheatCore::run_event without calling Connect()
     // (which would leak an extra immortal CheatCore::run_event on every rollback).
-    ckpt_ring_head = 0;
-    ckpt_ring_count = 0;
-    ring_coalesced = false;
+    ClearCheckpoints();
 
     const auto t1 = std::chrono::steady_clock::now();
     last_rb_us = us_since(t0, t1);
@@ -700,6 +710,19 @@ bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
     rb_kern_us_sum += kern_us;
     ++rb_count;
     return true;
+} catch (const std::exception& e) {
+    // Only preflight may return false. The old kernel and mappings no longer form a
+    // runnable guest once in-place restore begins, including when saving while paused.
+    throw RestoreError(e.what());
+}
+
+void RunAheadController::ClearCheckpoints() {
+    for (auto& slot : checkpoint_ring) {
+        slot.readers.clear();
+    }
+    ckpt_ring_head = 0;
+    ckpt_ring_count = 0;
+    ring_coalesced = false;
 }
 
 bool RunAheadController::BeginSpeculativeStep(bool suppress_present) {
@@ -749,6 +772,7 @@ void RunAheadController::StepAtBoundary() {
             phase = Phase::RunningSpeculative;
             return;
         }
+        system.gpu->WaitIdle();
         ram.SealActiveSlot();
         system.frame_limiter.SyncEmulatedTime(system.timing->GetGlobalTimeUs());
         const bool suppress_next = (remaining_prime > 1);
@@ -823,16 +847,7 @@ void RunAheadController::StepAtBoundary() {
         } else {
             Disengage(/*keep_audio_margin=*/inputs.configured_frames > 0);
         }
-        if (inputs.configured_frames == 0) {
-            for (auto& core : system.cpu_cores) {
-                core->SyncRunAheadJitMode(false);
-            }
-            if (ram_configured) {
-                // Release undo slabs, checkpoint buffers, and preserved FDs immediately when
-                // disabled live.
-                ReleaseDynamicBuffers();
-            }
-        } else if (decision.action == RunAheadPolicy::Action::Bypass && inputs.eligible) {
+        if (decision.action == RunAheadPolicy::Action::Bypass && inputs.eligible) {
             // If Run-Ahead was just toggled ON live from the runtime drawer, rebuild the JIT
             // during the pre-warm Bypass frame while MixFrameAhead is still active so the one-time
             // block recompile never drains the audio FIFO or causes a pitch-drop glitch.
@@ -876,14 +891,19 @@ void RunAheadController::StepAtBoundary() {
         const bool was_coalesced = ring_coalesced;
         const bool ramping_up =
             decision.target_depth > ckpt_ring_count && ckpt_ring_count > 0 && !was_coalesced;
-        if (was_coalesced) {
-            // Slot 0 covers both coalesced speculative frames: commit the coalesced slot cleanly,
-            // then step 1 frame so the next calm frame ramps 1f -> 2f cleanly.
+        system.gpu->WaitIdle();
+        const auto commit_oldest = [this] {
             ram.Commit(/*keep_armed=*/true);
             if (ckpt_ring_count > 0) {
+                checkpoint_ring[ckpt_ring_head].readers.clear();
                 ckpt_ring_head = (ckpt_ring_head + 1) % RunAheadRamDelta::MAX_SLOTS;
                 --ckpt_ring_count;
             }
+        };
+        if (was_coalesced) {
+            // Slot 0 covers both coalesced speculative frames: commit the coalesced slot cleanly,
+            // then step 1 frame so the next calm frame ramps 1f -> 2f cleanly.
+            commit_oldest();
             ring_coalesced = false;
         } else if (ramping_up) {
             // Grow the checkpoint ring by +1 slot in 1 host VBlank (1f -> 2f) without popping
@@ -894,11 +914,7 @@ void RunAheadController::StepAtBoundary() {
             // 1f) on a calm frame, drain extra buffered slots so the ring shrinks seamlessly
             // without disengaging to 0f.
             do {
-                ram.Commit(/*keep_armed=*/true);
-                if (ckpt_ring_count > 0) {
-                    ckpt_ring_head = (ckpt_ring_head + 1) % RunAheadRamDelta::MAX_SLOTS;
-                    --ckpt_ring_count;
-                }
+                commit_oldest();
             } while (ckpt_ring_count >= decision.target_depth && ckpt_ring_count > 0);
         }
         dirty_pages_sum += dirty_now;
@@ -995,7 +1011,7 @@ void RunAheadController::LogTelemetryIfDue() {
              "[RUNAHEAD] active={} depth={} commits={} ({:.1f}%) rollbacks={} defer={} primes={} "
              "async={} aborts={} overload={} stepdowns={} ckpt={:.0f}us (flat={:.0f}us/{:.0f}KiB "
              "sm={:.0f}us/{:.0f}KiB arch={:.0f}us/{:.0f}KiB kern={:.0f}us/{:.0f}KiB) "
-             "rb={:.0f}us (flat={:.0f}us sm={:.0f}us arch={:.0f}us kern={:.0f}us) "
+             "restores_in_window={} rb={:.0f}us (flat={:.0f}us sm={:.0f}us arch={:.0f}us kern={:.0f}us) "
              "dirty={:.0f}pg hot={}pg faults={:.1f}/f",
              policy.IsSpeculating(), policy.ActiveDepth(), stats.frames_committed, commit_pct,
              stats.frames_rolled_back, stats.deferred_intermediate_checkpoints, stats.frames_primed,
@@ -1004,7 +1020,7 @@ void RunAheadController::LogTelemetryIfDue() {
              static_cast<double>(last_ckpt_flat_bytes) / 1024.0, avg_ckpt_sm_us,
              static_cast<double>(last_ckpt_sm_bytes) / 1024.0, avg_ckpt_arch_us,
              static_cast<double>(last_ckpt_arch_bytes) / 1024.0, avg_ckpt_kern_us,
-             static_cast<double>(last_ckpt_kern_bytes) / 1024.0, avg_rb_us, avg_rb_flat_us,
+             static_cast<double>(last_ckpt_kern_bytes) / 1024.0, rb_count, avg_rb_us, avg_rb_flat_us,
              avg_rb_sm_us, avg_rb_arch_us, avg_rb_kern_us, avg_dirty, ram.HotPageCount(),
              avg_faults);
 

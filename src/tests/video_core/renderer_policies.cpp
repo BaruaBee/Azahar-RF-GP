@@ -40,6 +40,7 @@
 #include "video_core/renderer_vulkan/vk_cache_load_policy.h"
 #include "video_core/renderer_vulkan/vk_clear_substitution.h"
 #include "video_core/renderer_vulkan/vk_compiler_worker_policy.h"
+#include "video_core/renderer_vulkan/vk_small_draw_policy.h"
 #include "video_core/renderer_vulkan/vk_depth_first_policy.h"
 #include "video_core/renderer_vulkan/vk_display_policy.h"
 #include "video_core/renderer_vulkan/vk_image_reuse_policy.h"
@@ -413,6 +414,22 @@ TEST_CASE("Partial display tiles cover the last Morton write and preserve gaps",
             CHECK(out.extent == end);
             CHECK(out.partial_tiles == (((width | height) & 7u) != 0));
         }
+    }
+}
+
+TEST_CASE("Idle image trimming preserves the same reserve ratios across Vulkan tiers",
+          "[video_core][image_reuse]") {
+    using namespace Vulkan::ImagePoolPolicy;
+    const Time now = Time{} + Thresholds::IDLE;
+    for (Size capacity : {16 * MiB, 32 * MiB, 64 * MiB}) {
+        const Size minimum = capacity + capacity * 3 / 8;
+        CHECK(CanTrim(2, minimum, now, {}, now, false, capacity));
+        CHECK_FALSE(CanTrim(2, minimum - 1, now, {}, now, false, capacity));
+        CHECK_FALSE(CanTrim(1, minimum, now, {}, now, false, capacity));
+        CHECK_FALSE(CanTrim(2, minimum, now, {}, now, true, capacity));
+        CHECK_FALSE(CanTrim(2, minimum, now, now, now, false, capacity));
+        CHECK_FALSE(CanTrim(2, minimum, now, {}, now + Thresholds::COOLDOWN, false, capacity));
+        CHECK(MinFreeRange(capacity) == capacity / 4);
     }
 }
 
@@ -1215,7 +1232,7 @@ TEST_CASE("ScalePolicy matches display transfers with leading padded rows", "[vi
     }
 }
 
-TEST_CASE("Shared depth survives a break while unknown targets follow RF prediction", "[video_core]") {
+TEST_CASE("External work and draws sharing depth preserve the last pass", "[video_core]") {
     using Policy = Vulkan::DepthStorePolicy;
     Policy policy;
     constexpr u32 address = 0x100000;
@@ -1228,10 +1245,12 @@ TEST_CASE("Shared depth survives a break while unknown targets follow RF predict
     }
     const auto last = policy.BeginPass(image, full, false, pass);
     REQUIRE(last.may_omit_store);
-    policy.EndPass(image, last.pass_index, full, Policy::PreserveAtBreak(address, address),
+    policy.EndPass(image, last.pass_index, full, Policy::PreserveAtBreak(address, 0),
                    "external work", pass);
+    CHECK_FALSE(policy.HasLeftUnstored(image));
+    policy.NoteExternalRead(image, &full, "a blit", pass);
     CHECK_FALSE(policy.BeginPass(image, full, true, ++pass).loaded_dropped);
-    CHECK_FALSE(Policy::PreserveAtBreak(address, 0));
+    CHECK(Policy::PreserveAtBreak(address, address));
     CHECK_FALSE(Policy::PreserveAtBreak(0, 0));
     CHECK_FALSE(Policy::PreserveAtBreak(0, address));
     CHECK_FALSE(Policy::PreserveAtBreak(address, address * 2));
@@ -4044,3 +4063,69 @@ TEST_CASE("VulkanMemoryBudgetPolicy tiers and zero impact on >=8 GiB devices", "
 }
 
 } // namespace
+
+TEST_CASE("A pending full-screen fade cannot expose the previous scene", "[video_core][vulkan]") {
+    using Policy = Vulkan::SmallDrawPolicy;
+    CHECK(Policy::MustShow(1.0f, true));
+    CHECK_FALSE(Policy::MustShow(0.99f, true));
+    CHECK_FALSE(Policy::MustShow(0.25f, true));
+    CHECK(Policy::MustShow(0.25f, false));
+    CHECK_FALSE(Policy::MustShow(0.24f, false));
+    CHECK_FALSE(Policy::MustShow(0.0f, false));
+}
+
+TEST_CASE("Only recent compatible color targets request input usage", "[video_core][vulkan]") {
+    using Policy = Vulkan::InputAttachmentPolicy;
+    Policy history;
+    const Policy::Key a{1, 256, 512, 256, 0, true};
+    const Policy::Key b{2, 512, 1024, 512, 0, true};
+    const Policy::Key c{3, 256, 512, 256, 0, true};
+    CHECK_FALSE(history.Wants(a, true));
+    history.Note(a);
+    CHECK(history.Wants(a, true));
+    CHECK_FALSE(history.Wants(a, false));
+    CHECK_FALSE(history.Wants({1, 256, 512, 256, 1, true}, true));
+    CHECK_FALSE(history.Wants({1, 256, 512, 256, 0, false}, true));
+    CHECK_FALSE(history.Wants({1, 256, 512, 512, 0, true}, true));
+    CHECK_FALSE(history.Wants({1, 256, 256, 256, 0, true}, true));
+    history.Note(b);
+    history.Note(a);
+    history.Note(a);
+    CHECK(history.Wants(b, true));
+    history.Note(c);
+    CHECK_FALSE(history.Wants(b, true));
+    CHECK(history.Wants(a, true));
+    for (unsigned i = 1; i < Policy::Thresholds::LIFETIME; ++i) {
+        history.TickFrame();
+    }
+    CHECK(history.Wants(a, true));
+    history.Note(c);
+    history.TickFrame();
+    CHECK_FALSE(history.Wants(a, true));
+    CHECK(history.Wants(c, true));
+    history.Reset();
+    CHECK_FALSE(history.Wants(c, true));
+}
+
+TEST_CASE("Presentation checks stale GPU progress before backing off", "[video_core][vulkan]") {
+    struct Progress {
+        std::uint64_t known = 4;
+        std::uint64_t completed = 5;
+        unsigned refreshes = 0;
+        bool IsFree(std::uint64_t tick) const { return known >= tick; }
+        void Refresh() {
+            ++refreshes;
+            known = completed;
+        }
+    } gpu;
+    using Vulkan::AcquireSlotPolicy;
+    CHECK(AcquireSlotPolicy::Poll(gpu, 0));
+    CHECK(AcquireSlotPolicy::Poll(gpu, 4));
+    CHECK(gpu.refreshes == 0);
+    CHECK(AcquireSlotPolicy::Poll(gpu, 5));
+    CHECK(gpu.refreshes == 1);
+    CHECK_FALSE(AcquireSlotPolicy::Poll(gpu, 6));
+    CHECK(gpu.refreshes == 2);
+    gpu.completed = 6;
+    CHECK(AcquireSlotPolicy::Poll(gpu, 6));
+}

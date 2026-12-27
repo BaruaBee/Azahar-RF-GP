@@ -72,15 +72,7 @@ object GameMetadataCache {
     fun loadInitialGames(context: Context = CitraApplication.appContext): List<Game> {
         val cached = loadEntries(context)
         if (cached.isNotEmpty()) {
-            val result = ArrayList<Game>(cached.size)
-            val seenTitleIds = HashSet<Long>(cached.size)
-            for (entry in cached.values) {
-                val game = entry.game
-                if (game.isInstalled || game.titleId == 0L || seenTitleIds.add(game.titleId)) {
-                    result.add(game)
-                }
-            }
-            return result
+            return cached.values.map { it.game }
         }
         // One-time fallback to legacy SharedPreferences cache before first v2 scan writes it.
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
@@ -104,7 +96,7 @@ object GameMetadataCache {
      * without re-opening the ROM in JNI.
      */
     fun canReuse(
-        entry: Entry?,
+        entry: Entry,
         size: Long,
         lastModified: Long,
         updateStamp: Long,
@@ -113,7 +105,6 @@ object GameMetadataCache {
         expectedUriString: String?,
         isGooglePlayBuild: Boolean
     ): Boolean {
-        if (entry == null) return false
         if (size <= 0L || lastModified <= 0L) return false
         if (entry.size != size || entry.lastModified != lastModified) return false
         if (entry.updateStamp != updateStamp) return false
@@ -142,12 +133,9 @@ object GameMetadataCache {
     ): Boolean {
         synchronized(lock) {
             val previous = if (loaded) entries else (readBinary(cacheFile(context)) ?: emptyMap())
-            val changed = !entriesEqual(previous, newEntries) || !cacheFile(context).exists()
             entries = newEntries
             loaded = true
-            if (!changed) {
-                return false
-            }
+            if (previous == newEntries && cacheFile(context).exists()) return false
             writeBinary(cacheFile(context), newEntries)
             // Remove legacy multi-MB SharedPreferences XML blob once the binary cache exists.
             val prefs = PreferenceManager.getDefaultSharedPreferences(context)
@@ -156,36 +144,6 @@ object GameMetadataCache {
             }
             return true
         }
-    }
-
-    private fun entriesEqual(a: Map<String, Entry>, b: Map<String, Entry>): Boolean {
-        if (a.size != b.size) return false
-        for ((key, entryA) in a) {
-            val entryB = b[key] ?: return false
-            if (entryA.size != entryB.size ||
-                entryA.lastModified != entryB.lastModified ||
-                entryA.updateStamp != entryB.updateStamp ||
-                entryA.game.path != entryB.game.path ||
-                entryA.game.title != entryB.game.title ||
-                entryA.game.description != entryB.game.description ||
-                entryA.game.company != entryB.game.company ||
-                entryA.game.regions != entryB.game.regions ||
-                entryA.game.titleId != entryB.game.titleId ||
-                entryA.game.mediaType != entryB.game.mediaType ||
-                entryA.game.filename != entryB.game.filename ||
-                entryA.game.fileType != entryB.game.fileType ||
-                entryA.game.isCompressed != entryB.game.isCompressed ||
-                entryA.game.isInstalled != entryB.game.isInstalled ||
-                entryA.game.isSystemTitle != entryB.game.isSystemTitle ||
-                entryA.game.isVisibleSystemTitle != entryB.game.isVisibleSystemTitle ||
-                entryA.game.isInsertable != entryB.game.isInsertable ||
-                entryA.game.valid != entryB.game.valid ||
-                !entryA.game.icon.contentEquals(entryB.game.icon)
-            ) {
-                return false
-            }
-        }
-        return true
     }
 
     private fun readBinary(file: File): Map<String, Entry>? {

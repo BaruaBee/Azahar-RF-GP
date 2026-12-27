@@ -16,6 +16,7 @@
 #include "core/file_sys/file_backend.h"
 #include "core/hle/kernel/hle_ipc.h"
 #include "core/hle/service/boss/online_service.h"
+#include "core/hle/service/system_save.h"
 
 namespace Service::BOSS {
 
@@ -83,6 +84,9 @@ Result OnlineService::InitializeSession(u64 init_program_id) {
     if (archive_result.Succeeded()) {
         boss_system_save_data_archive = std::move(archive_result).Unwrap();
     } else if (archive_result.Code() == FileSys::ResultNotFound) {
+        if (DeferSystemSaveWrite(Core::System::GetInstance())) {
+            return ResultSuccess;
+        }
         // If the archive didn't exist, create the files inside
         systemsavedata_factory.Format(archive_path, FileSys::ArchiveFormatInfo(), 0, 0, 0);
 

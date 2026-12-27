@@ -135,9 +135,10 @@ public:
      * requested is not guaranteed to run, as this will be interrupted preemptively if a hardware
      * update is requested (e.g. on a thread switch).
      * @param tight_loop If false, the CPU single-steps.
+     * @param paused_save Only service the pending save. Never advance the guest to drain IPC.
      * @return Result status, indicating whethor or not the operation succeeded.
      */
-    [[nodiscard]] ResultStatus RunLoop(bool tight_loop = true);
+    [[nodiscard]] ResultStatus RunLoop(bool tight_loop = true, bool paused_save = false);
 
     /**
      * Runs one pass of all the work that must happen on the emulation thread outside of guest
@@ -174,7 +175,9 @@ public:
     enum class Signal : u32 { None, Shutdown, Reset, Save, Load };
 
     bool SendSignal(Signal signal, u32 param = 0, u64 expected_state = 0,
-                    u64 generation = 0);
+                    u64 generation = 0, bool paused_save = false);
+
+    SaveStateCompatibilityPolicy::RuntimeContext StateRuntimeContext(u64 program_id);
 
     u64 StateGeneration() {
         std::scoped_lock lock{signal_mutex};
@@ -702,10 +705,12 @@ private:
 
     bool SendSignalLocked(Signal signal, u32 param, u64 expected_state, u64 generation);
     u64 state_generation{};
+    SaveStateCompatibilityPolicy::RuntimeContext state_context{};
     std::atomic<bool> has_pending_signal{false};
     std::mutex signal_mutex;
     Signal current_signal{Signal::None};
     u32 signal_param{};
+    bool save_requested_paused{};
 
     std::function<bool()> mic_permission_func;
     bool mic_permission_granted = false;

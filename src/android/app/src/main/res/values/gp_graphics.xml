@@ -14,7 +14,6 @@
     <string name="gp_smart_texture_summary">GP smart enhancement is selected. Customize it here.</string>
     <string name="gp_sampling_summary">Choose how textures are drawn. Select GP smart enhancement for text and 2D artwork.</string>
     <string name="gp_sampling_running">Stop the game to switch to or from GP smart enhancement.</string>
-    <string name="gp_sampling_vulkan_only">Controls how texture pixels blend. GP smart enhancement requires Vulkan.</string>
     <string name="gp_filter_summary">Enlarge textures before drawing. Higher resolutions use more GPU memory.</string>
     <string name="gp_smart_filter_saved">GP uses the original textures. Your filter will apply again when you switch sampling modes.</string>
     <string name="gp_enhancement_settings">Customize GP smart enhancement</string>

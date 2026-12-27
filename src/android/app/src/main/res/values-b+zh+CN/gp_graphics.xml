@@ -17,7 +17,6 @@
     <string name="gp_smart_texture_summary">已选择 GP 智能增强，可在此调整细节。</string>
     <string name="gp_sampling_summary">控制贴图像素的混合方式。想增强文字和立绘，可选「GP 智能增强」。</string>
     <string name="gp_sampling_running">退出游戏后可切换 GP 智能增强。</string>
-    <string name="gp_sampling_vulkan_only">控制贴图像素的混合方式。GP 智能增强仅在 Vulkan 下生效。</string>
     <string name="gp_filter_summary">绘制前放大贴图。倍率越高，显存占用越多。</string>
     <string name="gp_smart_filter_saved">GP 使用原始贴图。滤镜选择会保留，切换到其他采样模式后恢复。</string>
     <string name="gp_enhancement_settings">自定义 GP 智能增强</string>

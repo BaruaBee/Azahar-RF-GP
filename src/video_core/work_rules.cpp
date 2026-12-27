@@ -116,10 +116,10 @@ bool WorkRules::LeavesOutTransfer(const TransferFacts& facts) {
                   [&](Entry& entry) { return entry.rule->OnTransfer(facts); }) != Vote::Carry;
 }
 
-void WorkRules::OtherWork() {
+void WorkRules::OtherWork(PAddr start, PAddr end) {
     const Busy at_work{busy};
     for (auto& entry : entries) {
-        entry->rule->OnOtherWork();
+        entry->rule->OnOtherWork(start, end);
     }
 }
 

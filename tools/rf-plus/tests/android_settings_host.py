@@ -25,8 +25,8 @@ def main(gradle, ini):
 
     parser = boolean[boolean.index("internal fun parse("):].split("\n        }", 1)[0] + "\n        }"
     code = STUBS.replace("BOOLEAN_PARSER", parser)
-    code += section("    fun readFile(", "    private fun writeLegacyGraphics(")
-    code += section("    suspend fun saveChanges(", "    fun getSettingsFile")
+    code += section("    private fun openInput(", "    private fun writeLegacyGraphics(")
+    code += section("    suspend fun saveChanges(", "    private fun getSettingsFile")
     with tempfile.TemporaryDirectory() as tmp:
         test = Path(tmp) / "SettingsTest.kt"
         jar = Path(tmp) / "test.jar"
@@ -60,7 +60,11 @@ import org.citra.citra_emu.utils.ShaderPack
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-class Uri(val filename:String) { val uri get() = this }
+class Uri(val filename:String) {
+    val uri get() = this
+    val scheme = "content"
+    val path: String? = null
+}
 typealias DocumentFile = Uri
 typealias Context = CitraApplication
 class SettingsActivityView { fun onSettingsFileNotFound(): Nothing = error("missing file") }
@@ -166,7 +170,7 @@ private fun checkShaderPack() {
 }
 fun main() = runBlocking {
     checkShaderPack()
-    val old = "[Core]\nnce=true\n"
+    val old = "[Core]\nnce=true\n[Renderer]\ngraphics_api=1\n"
     val settings = CitraSettings()
     disk[global] = old
     disk[game] = old
@@ -204,7 +208,8 @@ fun main() = runBlocking {
     job.join()
     check(settings.published == setOf("scale") && "bottom" in disk.getValue(game))
     check(disk.values.all { Wini(it.byteInputStream())["Core"]!!["nce"] == "true" })
-    println("PASS 36 NCE combinations twice, unchanged INIs, partial save, cancellation and game switch")
+    check(disk.values.all { Wini(it.byteInputStream())["Renderer"]!!["graphics_api"] == "1" })
+    println("PASS 36 NCE combinations twice, unchanged INIs, legacy renderer, partial save, cancellation and game switch")
 }
 """
 

@@ -170,7 +170,48 @@ MockDrawFacts MakeDraw(PAddr target, u64 hash, bool clear = false) {
     return f;
 }
 
+constexpr PAddr TEXTURE = 0x18400000;
+
+void SampleTexture(MockDrawFacts& draw) {
+    auto& regs = draw.regs.texturing;
+    regs.main_config.texture0_enable.Assign(1);
+    regs.texture0.address.Assign(TEXTURE >> 3);
+    regs.texture0.width.Assign(64);
+    regs.texture0.height.Assign(64);
+    regs.texture0.lod.max_level.Assign(1);
+    regs.texture0_format.Assign(Pica::TexturingRegs::TextureFormat::RGBA8);
+    regs.tev_stage0.color_source1.Assign(Pica::TexturingRegs::TevStageConfig::Source::Texture0);
+}
+
 } // namespace
+
+TEST_CASE("Texture dependencies grow in place and include every cube face",
+          "[video_core][work_rules]") {
+    SampledTextures sampled;
+    auto draw = MakeDraw(0x180BB880, 200, false);
+    SampleTexture(draw);
+    auto& regs = draw.regs.texturing;
+    regs.texture0.lod.max_level.Assign(0);
+    REQUIRE(sampled.Record(regs, 1));
+    CHECK_FALSE(sampled.Overlaps(TEXTURE + 0x4000, TEXTURE + 0x4004));
+    regs.texture0.lod.max_level.Assign(1);
+    REQUIRE(sampled.Record(regs, 1));
+    CHECK(sampled.Overlaps(TEXTURE + 0x4000, TEXTURE + 0x4004));
+    regs.texture0.type.Assign(Pica::TexturingRegs::TextureConfig::TextureCube);
+    for (u32 i = 0; i < 5; ++i) {
+        regs.cube_address[i].Assign(((TEXTURE + (i + 1) * 0x8000) >> 3) & 0x3FFFFF);
+    }
+    CHECK_FALSE(sampled.Record(regs, 5));
+    sampled.Clear();
+    REQUIRE(sampled.Record(regs, 6));
+    for (u32 face = 0; face < 6; ++face) {
+        const PAddr start = TEXTURE + face * 0x8000;
+        CHECK(sampled.Overlaps(start + 0x4FFC, start + 0x5000));
+        CHECK_FALSE(sampled.Overlaps(start + 0x5000, start + 0x5004));
+    }
+    sampled.Clear();
+    CHECK_FALSE(sampled.Overlaps(TEXTURE, TEXTURE + 0x30000));
+}
 
 TEST_CASE("RepeatedEyeRule: learns, skips identical right eye, respects gate and verify",
           "[video_core][work_rules]") {
@@ -191,16 +232,22 @@ TEST_CASE("RepeatedEyeRule: learns, skips identical right eye, respects gate and
     // Seed eye buffers on frame 0
     rule.OnFrameEnd(FrameFacts{top_fb, true});
 
+    PAddr restored = 0;
     auto run_frame = [&](bool second_eye_allowed, float right_shift = 0.0f) {
         int left_out = 0;
         auto clear1 = MakeDraw(TARGET, 100, true);
         auto draw1 = MakeDraw(TARGET, 200, false);
+        SampleTexture(draw1);
         CHECK(rule.OnDraw(clear1) == Vote::Carry);
         CHECK(rule.OnDraw(draw1) == Vote::Carry);
         CHECK(rule.OnTransfer(to_left) == Vote::Carry);
+        if (restored != 0) {
+            rule.OnOtherWork(restored, restored + 4);
+        }
 
         auto clear2 = MakeDraw(TARGET, 100, true);
         auto draw2 = MakeDraw(TARGET, 200, false);
+        SampleTexture(draw2);
         draw2.uniforms[0].x = Pica::f24::FromFloat32(1.0f + right_shift);
         if (rule.OnDraw(clear2) == Vote::Redundant) {
             left_out++;
@@ -218,45 +265,67 @@ TEST_CASE("RepeatedEyeRule: learns, skips identical right eye, respects gate and
         CHECK(run_frame(true) == 0);
     }
 
-    // Frame 5+: second run is voted Redundant (2 draws)
-    CHECK(run_frame(true) == 2);
-    // Tiny uniform shift within MAX_SAME_SHIFT (1e-6) still counts as same
-    CHECK(run_frame(true, 1e-7f) == 2);
-
-    // Verify pass (matching): runs second pass instead of skipping, then resumes skipping
-    verify.due_result = true;
-    verify.differs_result = false;
-    CHECK(run_frame(true) == 0);
-    CHECK(verify.keep_calls == 1);
-    CHECK(verify.differs_calls == 1);
-    verify.due_result = false;
-    CHECK(run_frame(true) == 2);
-
-    // Verify failure: holds rule back (leaves nothing out on subsequent frames)
-    verify.due_result = true;
-    verify.differs_result = true;
-    CHECK(run_frame(true) == 0);
-    CHECK(verify.differs_calls == 2);
-    verify.due_result = false;
-    for (int i = 0; i < 6; ++i) {
+    SECTION("A write inside the sampled texture breaks the repeat") {
+        restored = TEXTURE + 0x2000;
         CHECK(run_frame(true) == 0);
     }
+    SECTION("A write to level one breaks the repeat") {
+        restored = TEXTURE + 0x4000;
+        CHECK(run_frame(true) == 0);
+    }
+    SECTION("A write just beyond the last level preserves the repeat") {
+        restored = TEXTURE + 0x5000;
+        CHECK(run_frame(true) == 2);
+    }
+    SECTION("Restore overlapping the last word invalidates the comparison") {
+        restored = TARGET + TARGET_SIZE - 4;
+        CHECK(run_frame(true) == 0);
+    }
+    SECTION("Unrelated restore keeps the learned optimization") {
+        restored = TARGET + TARGET_SIZE;
+        CHECK(run_frame(true) == 2);
+    }
+    SECTION("Uninterrupted run") {
+        // Frame 5+: second run is voted Redundant (2 draws)
+        CHECK(run_frame(true) == 2);
+        // Tiny uniform shift within MAX_SAME_SHIFT (1e-6) still counts as same
+        CHECK(run_frame(true, 1e-7f) == 2);
 
-    // Separate instance: verify C6 right-eye gate disables rule immediately
-    RepeatedEyeRule gated_rule;
-    gated_rule.OnFrameEnd(FrameFacts{top_fb, false});
-    for (int i = 0; i < 6; ++i) {
-        auto c1 = MakeDraw(TARGET, 100, true);
-        auto d1 = MakeDraw(TARGET, 200, false);
-        CHECK(gated_rule.OnDraw(c1) == Vote::Carry);
-        CHECK(gated_rule.OnDraw(d1) == Vote::Carry);
-        CHECK(gated_rule.OnTransfer(to_left) == Vote::Carry);
-        auto c2 = MakeDraw(TARGET, 100, true);
-        auto d2 = MakeDraw(TARGET, 200, false);
-        CHECK(gated_rule.OnDraw(c2) == Vote::Carry);
-        CHECK(gated_rule.OnDraw(d2) == Vote::Carry);
-        CHECK(gated_rule.OnTransfer(to_right) == Vote::Carry);
+        // Verify pass (matching): runs second pass instead of skipping, then resumes skipping
+        verify.due_result = true;
+        verify.differs_result = false;
+        CHECK(run_frame(true) == 0);
+        CHECK(verify.keep_calls == 1);
+        CHECK(verify.differs_calls == 1);
+        verify.due_result = false;
+        CHECK(run_frame(true) == 2);
+
+        // Verify failure: holds rule back (leaves nothing out on subsequent frames)
+        verify.due_result = true;
+        verify.differs_result = true;
+        CHECK(run_frame(true) == 0);
+        CHECK(verify.differs_calls == 2);
+        verify.due_result = false;
+        for (int i = 0; i < 6; ++i) {
+            CHECK(run_frame(true) == 0);
+        }
+
+        // Separate instance: verify C6 right-eye gate disables rule immediately
+        RepeatedEyeRule gated_rule;
         gated_rule.OnFrameEnd(FrameFacts{top_fb, false});
+        for (int i = 0; i < 6; ++i) {
+            auto c1 = MakeDraw(TARGET, 100, true);
+            auto d1 = MakeDraw(TARGET, 200, false);
+            CHECK(gated_rule.OnDraw(c1) == Vote::Carry);
+            CHECK(gated_rule.OnDraw(d1) == Vote::Carry);
+            CHECK(gated_rule.OnTransfer(to_left) == Vote::Carry);
+            auto c2 = MakeDraw(TARGET, 100, true);
+            auto d2 = MakeDraw(TARGET, 200, false);
+            CHECK(gated_rule.OnDraw(c2) == Vote::Carry);
+            CHECK(gated_rule.OnDraw(d2) == Vote::Carry);
+            CHECK(gated_rule.OnTransfer(to_right) == Vote::Carry);
+            gated_rule.OnFrameEnd(FrameFacts{top_fb, false});
+        }
     }
 }
 
@@ -282,14 +351,20 @@ TEST_CASE("RepeatedRunRule: fill-started multi-target runs, gate, and verify",
 
     rule.OnFrameEnd(FrameFacts{top_fb, true});
 
+    PAddr restored = 0;
     auto run_frame = [&](bool allow) {
         int skipped = 0;
         auto d1 = MakeDraw(BUF, 300, false);
+        SampleTexture(d1);
         CHECK(rule.OnFill(fill) == Vote::Carry);
         CHECK(rule.OnDraw(d1) == Vote::Carry);
         CHECK(rule.OnTransfer(to_left) == Vote::Carry);
+        if (restored != 0) {
+            rule.OnOtherWork(restored, restored + 4);
+        }
 
         auto d2 = MakeDraw(BUF, 300, false);
+        SampleTexture(d2);
         if (rule.OnFill(fill) == Vote::Redundant) {
             skipped++;
         }
@@ -305,42 +380,64 @@ TEST_CASE("RepeatedRunRule: fill-started multi-target runs, gate, and verify",
     for (int i = 0; i < 5; ++i) {
         CHECK(run_frame(true) == 0);
     }
-    // Now skips both the fill and the draw of the second run
-    CHECK(run_frame(true) == 2);
-
-    // Verify mismatch triggers backoff
-    verify.due_result = true;
-    verify.differs_result = true;
-    CHECK(run_frame(true) == 0);
-    CHECK(verify.keep_calls == 1);
-    CHECK(verify.differs_calls == 1);
-    verify.due_result = false;
-    for (int i = 0; i < 6; ++i) {
+    SECTION("A write inside the sampled texture breaks the repeat") {
+        restored = TEXTURE + 0x2000;
         CHECK(run_frame(true) == 0);
     }
+    SECTION("A write to level one breaks the repeat") {
+        restored = TEXTURE + 0x4000;
+        CHECK(run_frame(true) == 0);
+    }
+    SECTION("A write just beyond the last level preserves the repeat") {
+        restored = TEXTURE + 0x5000;
+        CHECK(run_frame(true) == 2);
+    }
+    SECTION("Restore overlapping the last word invalidates the comparison") {
+        restored = BUF + BUF_SIZE - 4;
+        CHECK(run_frame(true) == 0);
+    }
+    SECTION("Unrelated restore keeps the learned optimization") {
+        restored = BUF + BUF_SIZE;
+        CHECK(run_frame(true) == 2);
+    }
+    SECTION("Uninterrupted run") {
+        // Now skips both the fill and the draw of the second run
+        CHECK(run_frame(true) == 2);
 
-    // Regression (MGS3D 1808CA00): a run that blends into an uncleared auxiliary buffer
-    // carries state from Run 1 into Run 2 and must NOT be skipped as repeatable.
-    RepeatedRunRule feedback_rule;
-    feedback_rule.OnFrameEnd(FrameFacts{top_fb, true});
-    constexpr PAddr AUX_BUF = 0x1810CA00;
-    for (int i = 0; i < 8; ++i) {
-        auto d1 = MakeDraw(BUF, 300, false);
-        auto aux1 = MakeDraw(AUX_BUF, 301, false);
-        aux1.regs.framebuffer.output_merger.alphablend_enable.Assign(1);
-        CHECK(feedback_rule.OnFill(fill) == Vote::Carry);
-        CHECK(feedback_rule.OnDraw(d1) == Vote::Carry);
-        CHECK(feedback_rule.OnDraw(aux1) == Vote::Carry);
-        CHECK(feedback_rule.OnTransfer(to_left) == Vote::Carry);
+        // Verify mismatch triggers backoff
+        verify.due_result = true;
+        verify.differs_result = true;
+        CHECK(run_frame(true) == 0);
+        CHECK(verify.keep_calls == 1);
+        CHECK(verify.differs_calls == 1);
+        verify.due_result = false;
+        for (int i = 0; i < 6; ++i) {
+            CHECK(run_frame(true) == 0);
+        }
 
-        auto d2 = MakeDraw(BUF, 300, false);
-        auto aux2 = MakeDraw(AUX_BUF, 301, false);
-        aux2.regs.framebuffer.output_merger.alphablend_enable.Assign(1);
-        CHECK(feedback_rule.OnFill(fill) == Vote::Carry);
-        CHECK(feedback_rule.OnDraw(d2) == Vote::Carry);
-        CHECK(feedback_rule.OnDraw(aux2) == Vote::Carry);
-        CHECK(feedback_rule.OnTransfer(to_right) == Vote::Carry);
+        // Regression (MGS3D 1808CA00): a run that blends into an uncleared auxiliary buffer
+        // carries state from Run 1 into Run 2 and must NOT be skipped as repeatable.
+        RepeatedRunRule feedback_rule;
         feedback_rule.OnFrameEnd(FrameFacts{top_fb, true});
+        constexpr PAddr AUX_BUF = 0x1810CA00;
+        for (int i = 0; i < 8; ++i) {
+            auto d1 = MakeDraw(BUF, 300, false);
+            auto aux1 = MakeDraw(AUX_BUF, 301, false);
+            aux1.regs.framebuffer.output_merger.alphablend_enable.Assign(1);
+            CHECK(feedback_rule.OnFill(fill) == Vote::Carry);
+            CHECK(feedback_rule.OnDraw(d1) == Vote::Carry);
+            CHECK(feedback_rule.OnDraw(aux1) == Vote::Carry);
+            CHECK(feedback_rule.OnTransfer(to_left) == Vote::Carry);
+
+            auto d2 = MakeDraw(BUF, 300, false);
+            auto aux2 = MakeDraw(AUX_BUF, 301, false);
+            aux2.regs.framebuffer.output_merger.alphablend_enable.Assign(1);
+            CHECK(feedback_rule.OnFill(fill) == Vote::Carry);
+            CHECK(feedback_rule.OnDraw(d2) == Vote::Carry);
+            CHECK(feedback_rule.OnDraw(aux2) == Vote::Carry);
+            CHECK(feedback_rule.OnTransfer(to_right) == Vote::Carry);
+            feedback_rule.OnFrameEnd(FrameFacts{top_fb, true});
+        }
     }
 }
 
@@ -440,6 +537,25 @@ TEST_CASE("TwinPassRule: learns twin pass, defers copy, verifies before second p
         CHECK(blend);
     }
 
+    SECTION("Restoring the second pass prefix overwrites the first pass suffix") {
+        for (u64 i = 0; i < 4; ++i) {
+            auto draw = make_scene_draw(500 + i, 0.0f);
+            REQUIRE(rule.OnDraw(draw) == Vote::Carry);
+        }
+        auto copy = make_copy_quad();
+        REQUIRE(rule.OnDraw(copy) == Vote::Redundant);
+        const auto before = carried_copies.size();
+        rule.OnOtherWork(TARGET, TARGET + 4);
+        CHECK(carried_copies.size() == before + 1);
+        for (u64 i = 0; i < 4; ++i) {
+            auto draw = make_scene_draw(500 + i, 0.005f);
+            CHECK(rule.OnDraw(draw) == Vote::Carry);
+        }
+        auto blend = make_blend_quad();
+        CHECK(rule.OnDraw(blend) == Vote::Carry);
+        return;
+    }
+
     SECTION("Save settles a pending copy once, load discards it without touching memory") {
         for (u64 i = 0; i < 4; ++i) {
             auto d = make_scene_draw(500 + i, 0.0f);
@@ -451,7 +567,7 @@ TEST_CASE("TwinPassRule: learns twin pass, defers copy, verifies before second p
         SECTION("Save") {
             rule.OnSettle();
             rule.Reset();
-            rule.OnOtherWork();
+            rule.OnOtherWork(TARGET, TARGET + 4);
             CHECK(carried_copies.size() == before + 1);
         }
         SECTION("Title switch") {
@@ -462,7 +578,7 @@ TEST_CASE("TwinPassRule: learns twin pass, defers copy, verifies before second p
         }
         SECTION("Load") {
             rule.Reset();
-            rule.OnOtherWork();
+            rule.OnOtherWork(TARGET, TARGET + 4);
             CHECK(carried_copies.size() == before);
         }
         int skipped = 0;

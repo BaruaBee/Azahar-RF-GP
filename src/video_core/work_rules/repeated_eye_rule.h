@@ -80,6 +80,7 @@ public:
     }
     Vote OnDraw(DrawFacts& facts) override;
     Vote OnFill(const FillFacts& facts) override;
+    void OnOtherWork(PAddr start, PAddr end) override;
     Vote OnTransfer(const TransferFacts& facts) override;
     void OnUnseen() override;
     void OnFrameEnd(const FrameFacts& facts) override;
@@ -187,7 +188,7 @@ private:
     /// The backdrop last found to cover its viewport, by its registers, and in which frame
     u64 backdrop_state{};
     u32 backdrop_frame{};
-    std::vector<PAddr> sampled;
+    SampledTextures sampled;
     bool too_many_sampled{};
     /// Where the first run's image was transferred to
     PAddr first_went_to{};

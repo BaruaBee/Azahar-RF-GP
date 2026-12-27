@@ -82,13 +82,8 @@ class MainActivity :
     override fun onCreate(savedInstanceState: Bundle?) {
         RefreshRateUtil.enforceRefreshRate(this)
 
-        val splashScreen = installSplashScreen()
+        installSplashScreen()
         CitraDirectoryUtils.attemptAutomaticUpdateDirectory()
-        splashScreen.setKeepOnScreenCondition {
-            !DirectoryInitialization.areCitraDirectoriesReady() &&
-                PermissionsHandler.hasWriteAccess(this) &&
-                !CitraDirectoryUtils.needToUpdateManually()
-        }
 
         if (PermissionsHandler.hasWriteAccess(applicationContext) &&
             DirectoryInitialization.areCitraDirectoriesReady() &&
@@ -252,6 +247,9 @@ class MainActivity :
     }
 
     private fun checkUserPermissions() {
+        // onResume retries after the activity can safely show dialogs again.
+        if (supportFragmentManager.isStateSaved) return
+
         val firstTimeSetup = PreferenceManager.getDefaultSharedPreferences(applicationContext)
             .getBoolean(CitraSettings.PREF_FIRST_APP_LAUNCH, true)
 
@@ -264,24 +262,17 @@ class MainActivity :
                 GrantMissingFilesystemPermissionFragment.newInstance()
                     .show(supportFragmentManager, GrantMissingFilesystemPermissionFragment.TAG)
 
-            if (supportFragmentManager.findFragmentByTag(
-                    GrantMissingFilesystemPermissionFragment.TAG
-                ) ==
-                null
-            ) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    if (!Environment.isExternalStorageManager()) {
-                        requestMissingFilesystemPermission()
-                    }
-                } else {
-                    if (ContextCompat.checkSelfPermission(
-                            this,
-                            Manifest.permission.WRITE_EXTERNAL_STORAGE
-                        ) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        requestMissingFilesystemPermission()
-                    }
+            val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
+            } else {
+                ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                    PackageManager.PERMISSION_GRANTED
+            }
+            if (!granted) {
+                if (supportFragmentManager.findFragmentByTag(GrantMissingFilesystemPermissionFragment.TAG) == null) {
+                    requestMissingFilesystemPermission()
                 }
+                return
             }
         }
 
@@ -303,9 +294,10 @@ class MainActivity :
             if (supportFragmentManager.findFragmentByTag(SelectUserDirectoryDialogFragment.TAG) ==
                 null
             ) {
-                if (NativeLibrary.getUserDirectory() == "") {
+                if (DirectoryInitialization.initializationFailed || NativeLibrary.getUserDirectory() == "") {
                     SelectUserDirectoryDialogFragment.newInstance(this)
                         .show(supportFragmentManager, SelectUserDirectoryDialogFragment.TAG)
+                    return
                 }
             }
         }
@@ -449,6 +441,7 @@ class MainActivity :
             ActivityResultContracts.OpenDocumentTree()
         ) { result: Uri? ->
             if (result == null) {
+                if (permissionsLost) homeViewModel.setPickingUserDir(false)
                 return@registerForActivityResult
             }
 

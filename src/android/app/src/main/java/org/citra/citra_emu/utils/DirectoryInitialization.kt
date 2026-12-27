@@ -88,7 +88,8 @@ object DirectoryInitialization {
             if (root.isBlank()) return false
             prepareConfigProfile(File(root), BuildUtil.storageProfile)
             true
-        } catch (e: IOException) {
+        } catch (e: Exception) {
+            if (e !is IOException && e !is SecurityException) throw e
             android.util.Log.e("Azahar", "Could not prepare separate settings", e)
             false
         }
@@ -106,6 +107,9 @@ object DirectoryInitialization {
     @JvmStatic
     fun areCitraDirectoriesReady(): Boolean =
         directoryState == DirectoryInitializationState.CITRA_DIRECTORIES_INITIALIZED
+
+    val initializationFailed: Boolean
+        get() = directoryState == DirectoryInitializationState.CANT_FIND_EXTERNAL_STORAGE
 
     fun resetCitraDirectoryState() {
         directoryState = null

@@ -24,6 +24,7 @@
 #include <unistd.h>
 #endif
 
+#include "common/external_content.h"
 #include "common/file_derived.h"
 #include "common/file_util.h"
 #include "common/string_util.h"
@@ -32,6 +33,33 @@
 #include "core/file_sys/path_parser.h"
 #include "core/file_sys/romfs_reader.h"
 #include "core/file_sys/savedata_archive.h"
+
+TEST_CASE("External CIA state paths survive descriptor reuse", "[common][savestate]") {
+    using namespace FileUtil;
+    const auto original = GetCurrentRomPath();
+    SetCurrentRomPath("fd://3");
+    SetExternalContent(ContentRole::Update, "fd://30", 91);
+    SetExternalContent(ContentRole::Dlc, "fd://31", 42);
+    const auto saved = GetExternalContentIds();
+    const auto rom = SerializePath("fd://3", true);
+    const auto update = SerializePath("fd://30", true);
+    const auto dlc = SerializePath("fd://31", true);
+    SetCurrentRomPath("fd://31");
+    CHECK_FALSE(MatchesExternalContent(saved));
+    CHECK(MatchesExternalContent({}));
+    CHECK_THROWS(SerializePath(update, false));
+    CHECK_THROWS(SerializePath("fd://31", false));
+    CHECK_THROWS(SerializePath("fd://30", true));
+    SetExternalContent(ContentRole::Dlc, "fd://30", 42);
+    SetExternalContent(ContentRole::Update, "fd://12", 92);
+    CHECK_FALSE(MatchesExternalContent(saved));
+    SetExternalContent(ContentRole::Update, "fd://12", 91);
+    CHECK(MatchesExternalContent(saved));
+    CHECK(SerializePath(update, false) == "fd://12");
+    CHECK(SerializePath(dlc, false) == "fd://30");
+    CHECK(SerializePath(rom, false) == "fd://31");
+    SetCurrentRomPath(original);
+}
 
 TEST_CASE("SplitFilename83 Sanity", "[common]") {
     std::string filename = "long_ass_file_name.cci";

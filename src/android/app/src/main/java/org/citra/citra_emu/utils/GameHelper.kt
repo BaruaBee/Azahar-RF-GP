@@ -28,16 +28,14 @@ object GameHelper {
 
     // Since the game val in GetGame is tied to the JNI we need to cache the game list in order to use it elsewhere
     @Volatile
-    var cachedGameList = mutableListOf<Game>()
+    var cachedGameList: List<Game> = emptyList()
 
     private val scanLock = Any()
-    private lateinit var preferences: SharedPreferences
 
     fun getGames(): List<Game> = synchronized(scanLock) {
         val startMs = SystemClock.elapsedRealtime()
         val games = mutableListOf<Game>()
         val context = CitraApplication.appContext
-        preferences = PreferenceManager.getDefaultSharedPreferences(context)
 
         val previousCache = GameMetadataCache.loadEntries(context)
         val nextCache = LinkedHashMap<String, GameMetadataCache.Entry>()
@@ -47,48 +45,50 @@ object GameHelper {
         var cacheHits = 0
         var parsedCount = 0
 
-        val seenTitleIds = mutableSetOf<Long>()
-        scanLibrary { doc, docKey ->
-            val existing = previousCache[docKey]
-            val updateStamp =
-                existing?.game?.titleId?.let { updateStampFor(it, updateStamps) } ?: 0L
-            val game = if (GameMetadataCache.canReuse(
+        fun readGame(
+            key: String,
+            uri: Uri,
+            filename: String,
+            size: Long,
+            lastModified: Long,
+            mediaType: Game.MediaType,
+            installed: Boolean
+        ): Game {
+            val existing = previousCache[key]
+            if (existing != null && GameMetadataCache.canReuse(
                     entry = existing,
-                    size = doc.size,
-                    lastModified = doc.lastModified,
-                    updateStamp = updateStamp,
-                    expectedFilename = doc.filename,
-                    expectedInstalled = false,
-                    expectedUriString = doc.uri.toString(),
+                    size = size,
+                    lastModified = lastModified,
+                    updateStamp = updateStampFor(existing.game.titleId, updateStamps),
+                    expectedFilename = filename,
+                    expectedInstalled = installed,
+                    expectedUriString = if (installed) null else uri.toString(),
                     isGooglePlayBuild = BuildUtil.isGooglePlayBuild
                 )
             ) {
                 cacheHits++
-                existing!!.game
-            } else {
-                parsedCount++
-                getGame(
-                    uri = doc.uri,
-                    isInstalled = false,
-                    addedToLibrary = true,
-                    mediaType = Game.MediaType.GAME_CARD,
-                    knownFilename = doc.filename
-                )
+                nextCache[key] = existing
+                return existing.game
             }
 
-            if (game.valid && doc.size > 0L && doc.lastModified > 0L) {
-                nextCache[docKey] = GameMetadataCache.Entry(
-                    key = docKey,
-                    size = doc.size,
-                    lastModified = doc.lastModified,
-                    updateStamp = updateStampFor(game.titleId, updateStamps),
-                    game = game
+            parsedCount++
+            val game = getGame(uri, installed, mediaType, filename)
+            if (game.valid && size > 0L && lastModified > 0L) {
+                nextCache[key] = GameMetadataCache.Entry(
+                    key, size, lastModified, updateStampFor(game.titleId, updateStamps), game
                 )
             }
+            return game
+        }
 
-            if (game.valid || doc.extension !in CiaPlan.extensions) {
-                if (game.titleId == 0L || seenTitleIds.add(game.titleId)) games.add(game)
-            }
+        // scanLibrary already deduplicates overlapping folders by document. Different
+        // files can share a title ID, including translations and alternate builds.
+        scanLibrary { doc, docKey ->
+            val game = readGame(
+                docKey, doc.uri, doc.filename, doc.size, doc.lastModified,
+                Game.MediaType.GAME_CARD, installed = false
+            )
+            if (game.valid || doc.extension !in CiaPlan.extensions) games.add(game)
             game.valid
         }
 
@@ -107,55 +107,24 @@ object GameHelper {
             val size = if (isRawFile) rawFile.length() else -1L
             val lastModified = if (isRawFile) rawFile.lastModified() else -1L
             val filename = installed.path.substringAfterLast('/')
-            val existing = previousCache[key]
-            val updateStamp =
-                existing?.game?.titleId?.let { updateStampFor(it, updateStamps) } ?: 0L
-
-            val game = if (GameMetadataCache.canReuse(
-                    entry = existing,
-                    size = size,
-                    lastModified = lastModified,
-                    updateStamp = updateStamp,
-                    expectedFilename = filename,
-                    expectedInstalled = true,
-                    expectedUriString = null,
-                    isGooglePlayBuild = BuildUtil.isGooglePlayBuild
+            games.add(
+                readGame(
+                    key, Uri.parse(installed.path), filename, size, lastModified,
+                    installed.mediaType, installed = true
                 )
-            ) {
-                cacheHits++
-                existing!!.game
-            } else {
-                parsedCount++
-                getGame(
-                    uri = Uri.parse(installed.path),
-                    isInstalled = true,
-                    addedToLibrary = true,
-                    mediaType = installed.mediaType,
-                    knownFilename = filename
-                )
-            }
-            games.add(game)
-            if (size > 0L && lastModified > 0L) {
-                nextCache[key] = GameMetadataCache.Entry(
-                    key = key,
-                    size = size,
-                    lastModified = lastModified,
-                    updateStamp = updateStampFor(game.titleId, updateStamps),
-                    game = game
-                )
-            }
+            )
         }
 
+        updateHistory(games, PreferenceManager.getDefaultSharedPreferences(context))
         val removedCount = (previousCache.keys - nextCache.keys).size
         GameMetadataCache.saveIfChanged(nextCache, context)
-        cachedGameList = games.toMutableList()
 
         val elapsedMs = SystemClock.elapsedRealtime() - startMs
         Log.info(
             "[GameHelper] Library scan: ${games.size} games " +
                 "($cacheHits cached, $parsedCount parsed, $removedCount removed) in $elapsedMs ms"
         )
-        return games.toList()
+        return games
     }
 
     private fun updateStampFor(titleId: Long, updateStamps: Map<Long, Long>): Long {
@@ -235,10 +204,45 @@ object GameHelper {
         addOns = content
     }
 
-    fun getGame(
+    private fun updateHistory(games: List<Game>, prefs: SharedPreferences) {
+        val added = games.filter { it.valid && !prefs.contains(it.keyAddedToLibraryTime) }
+        if (added.isEmpty()) return
+
+        // Fix3 already migrated by path, but left no filename ledger. An evicted file's
+        // UUID cannot identify its old name. Never restart filename import on those profiles.
+        val migration = "gp.history.importFilenames"
+        val editor = prefs.edit()
+        val importNames = if (prefs.contains(migration)) {
+            prefs.getBoolean(migration, false)
+        } else {
+            val pathKey = Regex("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}_AddedToLibraryTime")
+            prefs.all.keys.none { pathKey.matches(it) }.also { editor.putBoolean(migration, it) }
+        }
+
+        fun marker(name: String) = "gp.history.migrated.$name"
+        fun hasLegacy(name: String) =
+            prefs.contains("${name}_AddedToLibraryTime") || prefs.contains("${name}_LastPlayed")
+        val counts = if (importNames) games.groupingBy { it.filename }.eachCount() else emptyMap()
+        val now = System.currentTimeMillis()
+        for (game in added) {
+            val name = game.filename
+            val unused = importNames && hasLegacy(name) && !prefs.contains(marker(name))
+            // Even an ambiguous match consumes the legacy entry. Never guess again on a later scan.
+            if (unused) editor.putBoolean(marker(name), true)
+            val inherit = unused && counts[name] == 1
+            val addedTime = if (inherit) prefs.getLong("${name}_AddedToLibraryTime", now) else now
+            editor.putLong(game.keyAddedToLibraryTime, addedTime)
+            val oldPlayed = "${name}_LastPlayed"
+            if (inherit && prefs.contains(oldPlayed) && !prefs.contains(game.keyLastPlayedTime)) {
+                editor.putLong(game.keyLastPlayedTime, prefs.getLong(oldPlayed, 0L))
+            }
+        }
+        editor.apply()
+    }
+
+    private fun getGame(
         uri: Uri,
         isInstalled: Boolean,
-        addedToLibrary: Boolean,
         mediaType: Game.MediaType,
         knownFilename: String? = null
     ): Game {
@@ -270,7 +274,7 @@ object GameHelper {
             FileUtil.getFilename(Uri.parse(filePath))
         }
 
-        val newGame = Game(
+        return Game(
             valid,
             (
                 gameInfo?.getTitle() ?: resolvedFilename
@@ -302,22 +306,6 @@ object GameHelper {
             gameInfo?.getFileType()?.contains("(Z)") ?: false,
             resolvedFilename
         )
-
-        if (addedToLibrary && valid) {
-            val prefs = if (::preferences.isInitialized) {
-                preferences
-            } else {
-                PreferenceManager.getDefaultSharedPreferences(CitraApplication.appContext)
-            }
-            val addedTime = prefs.getLong(newGame.keyAddedToLibraryTime, 0L)
-            if (addedTime == 0L) {
-                prefs.edit()
-                    .putLong(newGame.keyAddedToLibraryTime, System.currentTimeMillis())
-                    .apply()
-            }
-        }
-
-        return newGame
     }
 
     fun getGameFromIntent(context: Context, intent: Intent): Game? {
@@ -335,7 +323,6 @@ object GameHelper {
                 getGame(
                     uri,
                     isInstalled = false,
-                    addedToLibrary = false,
                     mediaType = Game.MediaType.GAME_CARD
                 )
             } else {
@@ -343,7 +330,6 @@ object GameHelper {
                     getGame(
                         "fd://${fd.fd}".toUri(),
                         isInstalled = false,
-                        addedToLibrary = false,
                         mediaType = Game.MediaType.GAME_CARD
                     )
                 }

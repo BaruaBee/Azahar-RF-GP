@@ -1577,6 +1577,12 @@ void PicaCore::DrawArrays(bool is_indexed) {
     // usual.
     Facts facts{*this, is_indexed, false};
     if (work_rules != nullptr && work_rules->LeavesOutDraw(facts)) {
+        // A skipped draw can leave the entire first pass in place, including draws beyond
+        // this prefix. Stop keying before it can become a saved image or a prior result.
+        if (ListRepeat& repeat = *list_repeat; repeat.record && repeat.repeatable) {
+            repeat.repeatable = false;
+            repeat.why = DrawLeftOut;
+        }
         CITRA_FRAME_DUMP("draw left out: {}", work_rules->LastWhy());
         return;
     }

@@ -182,53 +182,50 @@ Type Config::GetSettingFromKey(const std::string& group, const std::string& key,
     const std::string default_str =
         default_android_values.contains(key) ? default_android_values.at(key) : "";
 
-    const bool has_per_game = per_game_config && per_game_config->HasValue(group, key);
-    const bool has_android = android_config && android_config->HasValue(group, key);
-
+    // Each layer inherits missing or empty entries from the previous one.
+    // Explicit false and zero remain overrides.
     if constexpr (std::is_same_v<Type, bool>) {
         bool value = (default_value && default_str == "")
                          ? *default_value
                          : (default_str == "1" || default_str == "true");
-        if (has_per_game) {
-            value = per_game_config->GetBoolean(group, key, value);
-        } else if (has_android) {
+        if (android_config) {
             value = android_config->GetBoolean(group, key, value);
+        }
+        if (per_game_config) {
+            value = per_game_config->GetBoolean(group, key, value);
         }
         return value;
     } else if constexpr (std::is_floating_point_v<Type>) {
         double value = (default_value && default_str == "")
                            ? static_cast<double>(*default_value)
                            : (default_str.empty() ? 0.0 : std::stod(default_str));
-        if (has_per_game) {
-            value = per_game_config->GetReal(group, key, value);
-        } else if (has_android) {
+        if (android_config) {
             value = android_config->GetReal(group, key, value);
+        }
+        if (per_game_config) {
+            value = per_game_config->GetReal(group, key, value);
         }
         return static_cast<Type>(value);
     } else if constexpr (std::is_integral_v<Type>) {
         long value = (default_value && default_str == "")
                          ? static_cast<long>(*default_value)
                          : (default_str.empty() ? 0L : std::stol(default_str));
-        // Empty game entries inherit the global integer, just like SettingsFile.
-        // An explicit zero (e.g. disabling a texture filter) is still an override.
-        if (has_android) {
+        if (android_config) {
             value = android_config->GetInteger(group, key, value);
         }
-        if (has_per_game) {
+        if (per_game_config) {
             value = per_game_config->GetInteger(group, key, value);
         }
         return static_cast<Type>(value);
     } else if constexpr (std::is_same_v<Type, std::string>) {
         std::string value = (default_value && default_str == "") ? *default_value : default_str;
-        if (has_per_game) {
-            // config.ini will return empty strings with get so need to make sure not to override
-            auto const configured = per_game_config->Get(group, key, value);
-            if (!configured.empty())
-                value = configured;
-        } else if (has_android) {
-            auto const configured = android_config->Get(group, key, value);
-            if (!configured.empty())
-                value = configured;
+        if (android_config) {
+            value = android_config->GetString(group, key, value);
+        }
+        if (per_game_config) {
+            // An empty per-game preset explicitly turns off the global shader.
+            return key == Settings::Keys::shader_preset ? per_game_config->Get(group, key, value)
+                                                        : per_game_config->GetString(group, key, value);
         }
         return value;
     } else {
@@ -240,7 +237,16 @@ bool Config::CompressCiaInstalls() {
     return GetSetting("Storage", Settings::values.compress_cia_installs);
 }
 
-void Config::ReadValues() {
+void Config::ApplyLatencyMode(Settings::LatencyMode mode, bool running) {
+    // The window chooses its presentation thread and front buffer at creation.
+    // A live preview or INI reload may only switch between standard and low.
+    if (!running || (!Settings::IsDirectFrontBufferEnabled() &&
+                     mode != Settings::LatencyMode::DirectFrontBuffer)) {
+        Settings::values.latency_mode = mode;
+    }
+}
+
+void Config::ReadValues(bool running) {
     std::scoped_lock lock{AndroidSession::config_mutex};
     // Controls - Always use the default_buttons and default_analogs on the native side, don't
     // actually read the INI file. It is only used by Kotlin, which will correctly dispatch
@@ -277,6 +283,8 @@ void Config::ReadValues() {
     ReadSetting("Renderer", Settings::values.use_gles);
     ReadSetting("Renderer", Settings::values.shaders_accurate_mul);
     ReadSetting("Renderer", Settings::values.graphics_api);
+    // GP sampling and PICA must see the active backend even with a legacy renderer preference.
+    Settings::values.graphics_api = Settings::GetWorkingGraphicsAPI();
     ReadSetting("Renderer", Settings::values.async_presentation);
     ReadSetting("Renderer", Settings::values.async_shader_compilation);
     ReadSetting("Renderer", Settings::values.stand_in_shaders);
@@ -291,7 +299,7 @@ void Config::ReadValues() {
     ReadSetting("Renderer", Settings::values.use_disk_shader_cache);
     ReadSetting("Renderer", Settings::values.use_vsync);
     ReadSetting("Renderer", Settings::values.use_limit_frames_ahead_of_gpu);
-    ReadSetting("Renderer", Settings::values.latency_mode);
+    ApplyLatencyMode(GetSetting("Renderer", Settings::values.latency_mode), running);
     ReadSetting("Renderer", Settings::values.run_ahead_frames);
     ReadSetting("Renderer", Settings::values.use_skip_duplicate_frames);
     ReadSetting("Renderer", Settings::values.texture_filter);
@@ -548,10 +556,10 @@ void Config::ApplyDrawSettings() {
     // Log key precedence alongside the effective settings dump, never paths or raw INI text.
     const auto source = [this](const char* group, const auto& setting) {
         const auto& key = setting.GetLabel();
-        if (per_game_config && per_game_config->HasValue(group, key)) {
+        if (per_game_config && !per_game_config->Get(group, key, "").empty()) {
             return "game";
         }
-        return android_config && android_config->HasValue(group, key) ? "global" : "default";
+        return android_config && !android_config->Get(group, key, "").empty() ? "global" : "default";
     };
     LOG_INFO(Frontend,
              "[GP-Config] sources cpu={} jit={} top={} bottom={} dynamic={} async_shaders={} "
@@ -569,7 +577,7 @@ void Config::ApplyDrawSettings() {
 
 Service::APT::FontOverride::Choice Config::SharedFontSource() {
     return {GetSettingFromKey<int>("System", "shared_font_source", 0),
-            per_game_config && per_game_config->HasValue("System", "shared_font_source")};
+            per_game_config && !per_game_config->Get("System", "shared_font_source", "").empty()};
 }
 
 // APT can reboot to another title without returning to RunCitra. Read just
@@ -588,7 +596,7 @@ Service::APT::FontOverride::Choice Config::SharedFontForJump(u64 title_id) {
         if (data.empty())
             continue;
         INIReader ini(data.c_str(), data.size());
-        if (ini.ParseError() >= 0 && ini.HasValue("System", "shared_font_source"))
+        if (ini.ParseError() >= 0 && !ini.Get("System", "shared_font_source", "").empty())
             return {static_cast<int>(ini.GetInteger("System", "shared_font_source", 0)),
                     path == custom_path};
     }
