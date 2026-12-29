@@ -6,6 +6,8 @@
 
 Azahar-RF-GP 是基于 [Azahar RF](https://github.com/rfandango/azahar-rf) 的非官方 Android 分支，整合了 [AzaharPlus](https://github.com/f4mrfaux/AzaharPlus) 的部分功能。1.1.3 同步 [RF 正式版 097eb754f](https://github.com/rfandango/azahar-rf/releases/tag/097eb754f)。
 
+内部测试企鹅群：296165854
+
 ## 1.1.3 更新内容
 
 - **离线更新日志** 在「选项 → 维护与偏好 → 更新日志」查看各版变化。当前版本默认展开，点版本标题可展开或收起。记录从 RF Plus 的早期探索写到 GP 1.1.3，包含 1.0.2a 预发布版。
